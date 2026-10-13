@@ -1,6 +1,5 @@
 node_modules/
 .e2e/
-dist/
 *.log
 .DS_Store
 __pycache__/
