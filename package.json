@@ -1,0 +1,45 @@
+{
+  "name": "mobile-network-mock",
+  "version": "0.1.0",
+  "description": "Network mock and request interception for mobile end-to-end testing",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "import": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "test": "node --experimental-strip-types --test tests/*.test.ts"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/knight-kk/mobile-network-mock.git"
+  },
+  "keywords": [
+    "mobile",
+    "e2e",
+    "testing",
+    "network-mock",
+    "android",
+    "ios",
+    "mitmproxy",
+    "mock"
+  ],
+  "author": "wkk",
+  "license": "MIT",
+  "peerDependencies": {
+    "@e2e-dev/mobile": ">=0.9.0"
+  },
+  "peerDependenciesMeta": {
+    "@e2e-dev/mobile": {
+      "optional": true
+    }
+  }
+}

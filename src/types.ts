@@ -1,0 +1,117 @@
+export type JsonPrimitive = string | number | boolean | null;
+export type JsonValue = JsonPrimitive | { [key: string]: JsonValue } | JsonValue[];
+
+/**
+ * One of `json`, `body`, or `path`, or none for an empty body. `path` is read
+ * from the project root. Its `Content-Type` follows the extension unless
+ * `contentType` or a `content-type` header sets one.
+ */
+export type RouteFulfillResponse = {
+  status?: number;
+  headers?: Record<string, string>;
+  /** Sets the `Content-Type` response header. */
+  contentType?: string;
+} & (
+  | { json: JsonValue; body?: never; path?: never }
+  | { body: string; json?: never; path?: never }
+  | { path: string; json?: never; body?: never }
+  | { body?: never; json?: never; path?: never }
+);
+
+/** What `continue` changes about the request before it goes to the network. */
+export interface RouteContinueOverrides {
+  /**
+   * Resolved against the intercepted URL. Must stay `http:` or `https:` and
+   * must keep the request's scheme.
+   */
+  url?: string;
+  /** Request method. */
+  method?: string;
+  /** Replaces every request header. */
+  headers?: Record<string, string>;
+  /** Request body. Omitted, the original body is kept. */
+  postData?: string;
+}
+
+export interface AndroidRoute {
+  /** The intercepted request. */
+  readonly request: AndroidRequest;
+  /** Fulfills the intercepted request once. */
+  fulfill(response?: RouteFulfillResponse): Promise<void>;
+  /** Sends the intercepted request to the network once, skipping every other route. */
+  continue(overrides?: RouteContinueOverrides): Promise<void>;
+  /** Hands the intercepted request to the route registered before this one, or the network when none matches. */
+  fallback(): Promise<void>;
+  /** Aborts the intercepted request once. */
+  abort(): Promise<void>;
+}
+
+export interface AndroidRequest {
+  readonly url: string;
+  readonly method: string;
+  /** Header names are lower-case. */
+  readonly headers: Readonly<Record<string, string>>;
+  /** UTF-8 body. Absent when the request has no body or the body is not UTF-8. */
+  readonly postData?: string;
+}
+
+export interface AndroidResponse {
+  /** Response URL. */
+  readonly url: string;
+  /** HTTP status. */
+  readonly status: number;
+  /** Response headers, lower-case names. */
+  readonly headers: Readonly<Record<string, string>>;
+  /** Parses the body as JSON. */
+  json<T = unknown>(): Promise<T>;
+  /** Reads the body as text. */
+  text(): Promise<string>;
+}
+
+export type RouteHandler = (route: AndroidRoute) => void | Promise<void>;
+
+/** Attempt-scoped network mock, shaped like the web `browser` route API. */
+export interface AndroidNetwork {
+  /** Adds a route. The newest route runs first. */
+  route(pattern: string | RegExp, handler: RouteHandler): Promise<void>;
+  /** Removes every route registered with this pattern. */
+  unroute(pattern: string | RegExp): Promise<void>;
+  /**
+   * Resolves with the next matching response. Start it before the action
+   * that sends the request. `timeout` is milliseconds.
+   */
+  waitForResponse(pattern: string | RegExp, options?: { timeout?: number }): Promise<AndroidResponse>;
+}
+
+/** What the mitmproxy addon applies. Bodies are base64. */
+export type ProxyDecision =
+  | { action: 'fulfill'; status: number; headers: Record<string, string>; body: string }
+  | {
+      action: 'continue';
+      url?: string;
+      method?: string;
+      headers?: Record<string, string>;
+      body?: string;
+    }
+  | { action: 'abort' };
+
+export interface ProxyRequest {
+  readonly url: string;
+  readonly method: string;
+  readonly headers: Readonly<Record<string, string>>;
+  /** Base64 body, or null when the request has no body. */
+  readonly body: string | null;
+}
+
+export interface ProxyObservedResponse {
+  readonly url: string;
+  readonly status: number;
+  readonly headers: Readonly<Record<string, string>>;
+  /** Base64 body. Empty when the response has no body. */
+  readonly body: string;
+}
+
+export type MobileRoute = AndroidRoute;
+export type MobileRequest = AndroidRequest;
+export type MobileResponse = AndroidResponse;
+export type MobileNetwork = AndroidNetwork;
