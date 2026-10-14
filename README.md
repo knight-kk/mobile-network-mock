@@ -9,7 +9,8 @@ Provides a declarative network route API parallel to Playwright / web \`browser.
 - **Declarative Route API**: \`network.route(pattern, handler)\` with \`route.fulfill()\`, \`route.continue()\`, \`route.abort()\`, and \`route.fallback()\`.
 - **Flexible Pattern Matching**: Supports glob patterns (\`*\`, \`**\`) and regular expressions against full request URLs.
 - **Request / Response Waiting**: \`network.waitForResponse(pattern, { timeout })\` to assert API responses.
-- **Automated Android System CA Injection**: Injects CA certificates into Android system store via RAM-only tmpfs bind-mount (supports Android 7+ and Android 14+ without modifying system partition or requiring \`-writable-system\`).
+- **No Root Required**: Works on unrooted devices and production images; certificate trust is a one-time manual install and the library prints the exact steps.
+- **Interactive Certificate Assist**: a local run that sees the device reject the proxy certificate pauses the test, opens \`http://mitm.it\` on the device, and waits for you to install the CA and press Enter. CI runs get a plain diagnostic that lists the rejected hosts instead.
 - **Non-blocking Proxy Lifecycle**: Isolated process lifecycle management with automatic cleanup on exit.
 - **Extensible Architecture**: Core routing and proxy layers are platform-agnostic, ready for both Android and iOS simulator setups.
 
@@ -32,7 +33,7 @@ Provides a declarative network route API parallel to Playwright / web \`browser.
 1. **Proxy Process (\`proxy.ts\`)**: Spawns an ephemeral \`mitmdump\` instance on \`127.0.0.1\`.
 2. **Control Plane (\`control.ts\`)**: Lightweight HTTP server communicating with \`addon.py\`.
 3. **Route Table (\`router.ts\`)**: Matches inbound requests against registered routes, queuing decisions.
-4. **Platform Setup (\`android.ts\`)**: Handles adb root, certificate installation, reverse tunneling, and proxy configuration.
+4. **Platform Setup (\`android.ts\`)**: Handles reverse tunneling and proxy settings (no root), and prints CA certificate guidance.
 
 ## Quick Start
 
@@ -80,9 +81,11 @@ await session.stop();
 ## Prerequisites
 
 - **mitmproxy**: \`mitmdump\` available on \`PATH\` or specified via \`E2E_MITMDUMP\`.
-- **Android Device / Emulator**:
-  - Requires \`adb root\` capability (userdebug or Google APIs system images, not Google Play store images).
-  - Certificate pinning must be disabled in debug builds under test.
+- **Android Device / Emulator**: USB debugging enabled. No root required.
+- **CA certificate (one time)**: the library only mocks traffic, it does not install certificates. The proxy reuses the machine-wide mitmproxy CA (\`~/.mitmproxy\`), so installing it once on a device covers every project. With the proxy running, open \`http://mitm.it\` on the device and install the Android certificate (or push \`~/.mitmproxy/mitmproxy-ca-cert.cer\` and install it as a CA certificate in Settings). \`prepareDevice\` prints these steps.
+  - Android 7+ (API 24+) apps only trust user CAs if the app opts in (\`networkSecurityConfig\`, usual in debug builds).
+  - Certificate pinning must be disabled in the build under test.
+  - If mock routes are not being applied, check this certificate first.
 
 ## Running Tests
 

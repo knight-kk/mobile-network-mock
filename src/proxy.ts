@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { closeSync, openSync, writeSync } from 'node:fs';
 import { mkdir, stat } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,8 +30,15 @@ export interface ProxyOptions {
   serial?: string;
   /** Listen port. Default: an ephemeral port. */
   port?: number;
-  /** Directory for `.e2e/mitmproxy` and the log. Default: the working directory. */
+  /** Directory for the `.e2e` log folder. Default: the working directory. */
   cwd?: string;
+  /**
+   * mitmproxy confdir, which holds the CA. Default: `~/.mitmproxy`, shared
+   * with every mitmproxy run on the machine, so a device that installed that
+   * CA once trusts every project's proxy. Set a project-local directory to
+   * keep a per-project CA instead.
+   */
+  confdir?: string;
 }
 
 /**
@@ -39,7 +47,7 @@ export interface ProxyOptions {
  */
 export async function startProxy(options: ProxyOptions = {}): Promise<ProxySession> {
   const cwd = options.cwd ?? process.cwd();
-  const confdir = path.join(cwd, '.e2e', 'mitmproxy');
+  const confdir = options.confdir ?? path.join(homedir(), '.mitmproxy');
   const logDir = path.join(cwd, '.e2e', 'logs');
   await mkdir(confdir, { recursive: true });
   await mkdir(logDir, { recursive: true });

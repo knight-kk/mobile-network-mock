@@ -59,6 +59,20 @@ class E2EAndroidMock:
         except Exception as error:
             ctx.log.warn(f"e2e android mock could not record a response: {error}")
 
+    async def tls_failed_client(self, data) -> None:
+        """The device refused our certificate. Reported so tests can guide the user."""
+        conn = getattr(data, "conn", None)
+        host = getattr(conn, "sni", None)
+        if not host:
+            address = getattr(conn, "address", None) or [None]
+            host = address[0]
+        payload = {"host": host or "unknown"}
+        try:
+            await asyncio.to_thread(_post, ctx.options.control_url + "/tls-failed", payload)
+        except Exception as error:
+            # Diagnostics only; a lost report must not break the proxy.
+            ctx.log.debug(f"e2e android mock could not report a TLS failure: {error}")
+
 
 def _apply(flow: http.HTTPFlow, decision: dict) -> None:
     action = decision.get("action")

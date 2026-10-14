@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import {
-  certInjectScript,
+  certInstallGuide,
   clearProxySettingArgs,
   deviceSerials,
   isEmulator,
@@ -40,10 +40,18 @@ test('proxy settings name the host and clear them afterwards', () => {
   assert.ok(clearProxySettingArgs().some((args) => args.includes('http_proxy') && args.includes(':0')));
 });
 
-test('the CA script bind-mounts the store into zygote', () => {
-  const script = certInjectScript();
-  assert.match(script, /nsenter -t "\$Z_PID" -m/);
-  assert.match(script, /mount -t tmpfs tmpfs \/system\/etc\/security\/cacerts/);
-  assert.match(script, /E2E_CA_VISIBLE/);
-  assert.match(script, /E2E_CA_NO_NSENTER/);
+test('certificate guidance names the CA file and both install paths', () => {
+  const guide = certInstallGuide('/work/.e2e/mitmproxy/mitmproxy-ca-cert.cer', 'emulator-5554');
+  assert.match(guide, /does not install certificates/);
+  assert.match(guide, /mitmproxy-ca-cert\.cer/);
+  assert.match(guide, /http:\/\/mitm\.it/);
+  assert.match(guide, /adb -s emulator-5554 push \/work\/\.e2e\/mitmproxy\/mitmproxy-ca-cert\.cer \/sdcard\/mitmproxy-ca\.crt/);
+  assert.match(guide, /CA certificate/);
+  assert.match(guide, /installed and trusted/);
+  assert.ok(!guide.includes('adb -s  push'));
+});
+
+test('certificate guidance works without a serial', () => {
+  const guide = certInstallGuide('/tmp/ca.pem');
+  assert.match(guide, /adb push \/tmp\/ca\.pem \/sdcard\/mitmproxy-ca\.crt/);
 });

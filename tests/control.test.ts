@@ -4,6 +4,26 @@ import { test } from 'node:test';
 import { ControlServer } from '../src/control.ts';
 import { RouteTable } from '../src/router.ts';
 
+test('the control plane records client TLS failures for diagnostics', async () => {
+  const control = new ControlServer();
+  const port = await control.listen();
+  try {
+    assert.deepEqual(control.recentTlsFailures(), []);
+    const first = await post(port, '/tls-failed', { host: 'api.example.com' });
+    const repeat = await post(port, '/tls-failed', { host: 'api.example.com' });
+    const missing = await post(port, '/tls-failed', {});
+    const unknownPath = await post(port, '/nope', {});
+    assert.equal(first.status, 204);
+    assert.equal(repeat.status, 204);
+    assert.equal(missing.status, 204);
+    assert.equal(unknownPath.status, 404);
+    assert.deepEqual(control.recentTlsFailures(), ['api.example.com', 'unknown']);
+  } finally {
+    await control.close();
+  }
+  assert.deepEqual(control.recentTlsFailures(), []);
+});
+
 test('the control plane fulfills a matching route and continues the rest', async () => {
   const control = new ControlServer();
   const port = await control.listen();

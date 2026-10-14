@@ -138,7 +138,13 @@ export class RouteTable {
         reject,
         timer: setTimeout(() => {
           this.removeWaiter(waiter);
-          reject(new AndroidMockError(`waitForResponse timed out waiting for ${describePattern(pattern)}`));
+          reject(
+            new AndroidMockError(
+              `waitForResponse timed out waiting for ${describePattern(pattern)}. ` +
+                'If mock routes are not being applied at all, the device may not trust the proxy: ' +
+                'check that the mitmproxy CA certificate is installed and trusted (see the guidance prepareDevice prints).',
+            ),
+          );
         }, timeoutMs),
       };
       this.waiters.push(waiter);

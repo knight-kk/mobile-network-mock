@@ -14,6 +14,7 @@ const BODY_LIMIT = 8 * 1024 * 1024;
 export class ControlServer {
   private server: Server | undefined;
   private active: RouteTable | undefined;
+  private tlsFailures: string[] = [];
 
   activate(table: RouteTable): void {
     this.active = table;
@@ -53,21 +54,41 @@ export class ControlServer {
     return `http://127.0.0.1:${address.port}`;
   }
 
+  /** Hosts whose client TLS handshake failed on this server, deduplicated and bounded. */
+  recentTlsFailures(): string[] {
+    return [...this.tlsFailures];
+  }
+
   async close(): Promise<void> {
     const server = this.server;
     this.server = undefined;
     this.active = undefined;
+    this.tlsFailures = [];
     if (!server) return;
     await new Promise<void>((resolve, reject) => {
       server.close((error) => (error ? reject(error) : resolve()));
     });
   }
 
+  private recordTlsFailure(host: unknown): void {
+    const name = typeof host === 'string' && host.length > 0 ? host : 'unknown';
+    if (!this.tlsFailures.includes(name)) this.tlsFailures.push(name);
+    if (this.tlsFailures.length > 20) this.tlsFailures.shift();
+  }
+
   private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
     try {
       const payload = await readBody(request);
-      if (request.method !== 'POST' || (request.url !== '/intercept' && request.url !== '/response')) {
+      const known =
+        request.method === 'POST' &&
+        (request.url === '/intercept' || request.url === '/response' || request.url === '/tls-failed');
+      if (!known) {
         sendJson(response, 404, { error: 'not found' });
+        return;
+      }
+      if (request.url === '/tls-failed') {
+        this.recordTlsFailure((payload as { host?: unknown }).host);
+        sendJson(response, 204, {});
         return;
       }
       const table = this.active;

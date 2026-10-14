@@ -1,6 +1,8 @@
 import { test as base } from '@e2e-dev/mobile';
 
+import { createAdb } from './android.ts';
 import { AndroidMockError, MobileMockError, asError } from './errors.ts';
+import { interactiveDefault, withCertAssist } from './interactive.ts';
 import { createNetwork } from './network.ts';
 import { startProxy, type ProxyOptions, type ProxySession } from './proxy.ts';
 import { RouteTable } from './router.ts';
@@ -45,14 +47,25 @@ export { AndroidMockError, MobileMockError } from './errors.ts';
  * });
  * ```
  *
- * The device has to allow `adb root` (a userdebug / Google APIs emulator, not
- * a Google Play image). Apps that pin certificates ignore the installed CA.
- * Call `app.open()` or `app.restart()` after registering routes so the
- * process picks up the proxy. The CA mount lasts until the emulator reboots.
+ * The device does not need to be rooted. `prepareDevice` points the device
+ * at the proxy and prints how to trust the mitmproxy CA once; this library
+ * only mocks traffic, it does not install certificates. Apps on Android 7+
+ * ignore user CAs unless the build under test opts in, and pinned
+ * certificates bypass the CA. Call `app.open()` or `app.restart()` after
+ * registering routes so the process picks up the proxy. If mocks do not
+ * apply, check that the certificate is installed correctly; interactive runs
+ * (a terminal without `CI` set) detect this failure, open `http://mitm.it`
+ * on the device, and wait for Enter so the test can be rerun.
  */
 export interface NetworkFixtureOptions extends ProxyOptions {
   /** How long `waitForResponse` waits when the call sets no timeout. Default 30 seconds. */
   responseTimeout?: number;
+  /**
+   * Pause for a human when the device rejects the proxy certificate: the
+   * fixture opens `http://mitm.it` on the device and waits for Enter.
+   * Default: enabled only when stdin and stdout are TTYs and `CI` is unset.
+   */
+  interactive?: boolean;
 }
 
 let singleton: Promise<ProxySession> | undefined;
@@ -77,10 +90,19 @@ export async function androidNetwork(
     );
   }
   const session = await sessionFor(options);
-  await session.prepareDevice(options?.serial);
+  const prepared = await session.prepareDevice(options?.serial);
   const table = new RouteTable();
   session.control.activate(table);
-  const network = createNetwork(table, options?.responseTimeout ?? 30_000);
+  const plain = createNetwork(table, options?.responseTimeout ?? 30_000, session.control);
+  const network =
+    options?.interactive ?? interactiveDefault()
+      ? withCertAssist(plain, {
+          adb: createAdb(),
+          serial: prepared.serial,
+          certPath: session.certPath,
+          control: session.control,
+        })
+      : plain;
   let useError: unknown;
   try {
     await use(network);
