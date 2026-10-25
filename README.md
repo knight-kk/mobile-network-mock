@@ -11,6 +11,7 @@ Provides a declarative network route API parallel to Playwright / web \`browser.
 - **Request / Response Waiting**: \`network.waitForResponse(pattern, { timeout })\` to assert API responses.
 - **No Root Required**: Works on unrooted devices and production images; certificate trust is a one-time manual install and the library prints the exact steps.
 - **Interactive Certificate Assist**: a local run that sees the device reject the proxy certificate pauses the test, opens \`http://mitm.it\` on the device, and waits for you to install the CA and press Enter. CI runs get a plain diagnostic that lists the rejected hosts instead.
+- **Device Proxy That Cannot Leak**: the proxy setting and the \`adb reverse\` tunnel live in the device's global state, so they are cleared on \`SIGINT\`, \`SIGTERM\`, \`SIGHUP\` and on a normal exit, and a later run heals a proxy an earlier run left behind.
 - **Non-blocking Proxy Lifecycle**: Isolated process lifecycle management with automatic cleanup on exit.
 - **Extensible Architecture**: Core routing and proxy layers are platform-agnostic, ready for both Android and iOS simulator setups.
 
@@ -76,6 +77,58 @@ await session.prepareDevice(); // configures adb reverse & proxy settings
 // ... run your tests ...
 
 await session.stop();
+```
+
+## Device Proxy Lifecycle
+
+The proxy setting and the \`adb reverse\` tunnel are written to the device's
+global state, so they outlive the process that created them. A run that ends
+without clearing them leaves the phone pointing at a port nobody listens on:
+the WiFi and the signal bars look fine, but every HTTP request goes nowhere.
+
+The session handles that:
+
+- \`SIGINT\`, \`SIGTERM\` and \`SIGHUP\` run the cleanup and wait for it before the
+  process dies, so an interrupted run no longer leaves a dead proxy behind.
+- A normal exit runs the same cleanup through \`beforeExit\`.
+- The next run heals a leftover: a proxy pointing at a loopback port that
+  nothing listens on is detected and cleared before the session takes over.
+- Reverse tunnels whose host port is dead are removed, so they do not pile up
+  over the runs; a tunnel to a port that still answers is left alone.
+
+```ts
+import { inspectDeviceProxy, resetDeviceProxy, startProxy } from "mobile-network-mock";
+
+const session = await startProxy();
+await session.prepareDevice();
+
+// Read the device state at any time.
+const state = await session.deviceProxyState();
+// { serial, httpProxy, host, port, exclusionList, reverseTunnels }
+
+// Put the proxy the device had before this session back.
+await session.restoreDeviceProxy();
+
+// Or clear the proxy without stopping the proxy.
+await session.clearDeviceProxy();
+```
+
+The helpers also work without a session:
+
+```ts
+await inspectDeviceProxy();   // read only
+await resetDeviceProxy();     // clear the device-wide proxy and dead tunnels
+```
+
+If a device is already stuck on a dead proxy (for example after a \`SIGKILL\`,
+which no process can catch), clear it by hand:
+
+```bash
+adb -s <serial> shell settings delete global http_proxy
+adb -s <serial> shell settings delete global global_http_proxy_host
+adb -s <serial> shell settings delete global global_http_proxy_port
+adb -s <serial> shell settings delete global global_http_proxy_exclusion_list
+adb -s <serial> reverse --remove-all
 ```
 
 ## Prerequisites

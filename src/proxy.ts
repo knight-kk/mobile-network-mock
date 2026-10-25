@@ -1,14 +1,24 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { closeSync, openSync, writeSync } from 'node:fs';
 import { mkdir, stat } from 'node:fs/promises';
+import type { Socket } from 'node:net';
 import { homedir } from 'node:os';
-import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { createAdb, prepareDevice, type PreparedProxy } from './android.ts';
+import {
+  clearDeviceProxy as clearProxyOnDevice,
+  createAdb,
+  prepareDevice,
+  readDeviceProxyState,
+  resolveSerial,
+  type DeviceProxyState,
+  type PreparedProxy,
+} from './android.ts';
 import { ControlServer } from './control.ts';
 import { AndroidMockError } from './errors.ts';
+import { installExitHandlers } from './lifecycle.ts';
+import { canConnect, freePort } from './net.ts';
 
 const ADDON = fileURLToPath(new URL('./addon.py', import.meta.url));
 
@@ -18,6 +28,12 @@ export interface ProxySession {
   readonly certPath: string;
   /** Points the device at this proxy once. Later calls reuse the same device setup. */
   prepareDevice(serial?: string): Promise<PreparedProxy>;
+  /** The device's current proxy settings and reverse tunnels. */
+  deviceProxyState(): Promise<DeviceProxyState>;
+  /** Removes the proxy this session installed, without stopping mitmdump. */
+  clearDeviceProxy(): Promise<void>;
+  /** Puts the device back to the proxy it had before `prepareDevice`. */
+  restoreDeviceProxy(): Promise<void>;
   stop(): Promise<void>;
 }
 
@@ -43,7 +59,12 @@ export interface ProxyOptions {
 
 /**
  * One mitmdump plus its control plane. The server and the process are
- * unref'd so an e2e worker can exit; `stop` runs on `beforeExit`.
+ * unref'd so an e2e worker can exit.
+ *
+ * The device-side settings (`http_proxy` and the `adb reverse` tunnel) live
+ * in the device's global state and outlive this process, so the session
+ * installs exit handlers that always clear them: on `SIGINT`, `SIGTERM` and
+ * `SIGHUP`, and when the event loop drains on its own.
  */
 export async function startProxy(options: ProxyOptions = {}): Promise<ProxySession> {
   const cwd = options.cwd ?? process.cwd();
@@ -60,7 +81,8 @@ export async function startProxy(options: ProxyOptions = {}): Promise<ProxySessi
   const log = openSync(logPath, 'a');
   const writeLog = (chunk: Buffer | string): void => {
     try {
-      writeSync(log, chunk);
+      if (typeof chunk === 'string') writeSync(log, chunk);
+      else writeSync(log, chunk);
     } catch {
       // The proxy is already failing; losing a log line is secondary.
     }
@@ -89,21 +111,68 @@ export async function startProxy(options: ProxyOptions = {}): Promise<ProxySessi
   child.stdout?.on('data', writeLog);
   child.stderr?.on('data', writeLog);
   // A pipe or the child would keep the e2e worker alive after the last test.
-  child.stdout?.unref();
-  child.stderr?.unref();
+  (child.stdout as Socket | null)?.unref();
+  (child.stderr as Socket | null)?.unref();
   child.unref();
 
   let stopped = false;
-  const stop = async (): Promise<void> => {
-    if (stopped) return;
-    stopped = true;
-    await stopChild(child);
-    await control.close().catch(() => undefined);
+  let prepared: PreparedProxy | undefined;
+  let preparing: Promise<PreparedProxy> | undefined;
+  let stopPromise: Promise<void> | undefined;
+  let disposeHandlers: () => void = () => {};
+
+  const onExit = () => {
+    if (!stopped) child.kill('SIGKILL');
+  };
+  process.on('exit', onExit);
+
+  /**
+   * Removes the proxy this session installed from the device. Without this
+   * the phone keeps pointing at a port that stops listening when the run
+   * ends, and every request goes nowhere.
+   */
+  const clearPreparedDevice = async (): Promise<void> => {
+    if (preparing) await preparing.catch(() => undefined);
+    if (!prepared) return;
+    const current = prepared;
+    prepared = undefined;
     try {
-      closeSync(log);
-    } catch {
-      // Already closed.
+      await current.clear();
+    } catch (error) {
+      console.error(
+        `[mobile-network-mock] could not clear the proxy on ${current.serial}. ` +
+          'Run "adb -s ' +
+          current.serial +
+          ' shell settings delete global http_proxy" to put the device back online.',
+        error,
+      );
     }
+  };
+
+  /**
+   * Drops the cached device setup, so the next `prepareDevice` sets the proxy
+   * up again instead of returning a setup that is no longer on the device.
+   */
+  const forgetPrepared = (): void => {
+    prepared = undefined;
+    preparing = undefined;
+  };
+
+  const stop = async (): Promise<void> => {
+    stopPromise ??= (async () => {
+      stopped = true;
+      await clearPreparedDevice();
+      await stopChild(child);
+      await control.close().catch(() => undefined);
+      try {
+        closeSync(log);
+      } catch {
+        // Already closed.
+      }
+      disposeHandlers();
+      process.off('exit', onExit);
+    })();
+    return stopPromise;
   };
 
   const failed = new Promise<never>((_, reject) => {
@@ -130,8 +199,7 @@ export async function startProxy(options: ProxyOptions = {}): Promise<ProxySessi
     throw error;
   }
 
-  let prepared: PreparedProxy | undefined;
-  let preparing: Promise<PreparedProxy> | undefined;
+  const adb = createAdb(options.adb);
   const session: ProxySession = {
     control,
     port,
@@ -142,7 +210,7 @@ export async function startProxy(options: ProxyOptions = {}): Promise<ProxySessi
         return Promise.reject(new AndroidMockError(`this worker already prepared ${prepared.serial}`));
       }
       if (prepared) return Promise.resolve(prepared);
-      preparing ??= prepareDevice(createAdb(options.adb), {
+      preparing ??= prepareDevice(adb, {
         serial: wanted,
         certPath: session.certPath,
         port,
@@ -159,20 +227,35 @@ export async function startProxy(options: ProxyOptions = {}): Promise<ProxySessi
       );
       return preparing;
     },
-    stop: async () => {
-      if (prepared) await prepared.clear().catch(() => undefined);
-      prepared = undefined;
-      await stop();
+    async deviceProxyState() {
+      const serial = prepared?.serial ?? (await resolveSerial(adb, options.serial));
+      return readDeviceProxyState(adb, serial);
     },
+    async clearDeviceProxy() {
+      const serial = prepared?.serial ?? (await resolveSerial(adb, options.serial));
+      await clearProxyOnDevice(adb, serial, { port });
+      // The device no longer points at this proxy, so the next
+      // `prepareDevice` has to set it up again.
+      forgetPrepared();
+    },
+    async restoreDeviceProxy() {
+      if (!prepared) return;
+      await prepared.restore();
+      forgetPrepared();
+    },
+    stop,
   };
 
-  const onExit = () => {
-    if (!stopped) child.kill('SIGKILL');
-  };
-  process.on('exit', onExit);
-  process.once('beforeExit', () => {
-    void session.stop();
+  // The signal handlers are the only path that survives an interrupted run:
+  // `beforeExit` never fires when the process is killed.
+  const handlers = installExitHandlers({
+    cleanup: stop,
+    timeoutMs: 15_000,
+    onError: (error) => {
+      console.error('[mobile-network-mock] cleanup did not finish cleanly:', error);
+    },
   });
+  disposeHandlers = handlers.dispose;
   return session;
 }
 
@@ -189,19 +272,6 @@ async function waitForReady(port: number, certPath: string): Promise<void> {
   throw new AndroidMockError(`${last}. mitmdump did not become ready`);
 }
 
-function canConnect(port: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    const socket = net.connect({ host: '127.0.0.1', port });
-    const done = (value: boolean) => {
-      socket.removeAllListeners();
-      socket.destroy();
-      resolve(value);
-    };
-    socket.once('connect', () => done(true));
-    socket.once('error', () => done(false));
-  });
-}
-
 async function fileExists(file: string): Promise<boolean> {
   try {
     const info = await stat(file);
@@ -209,18 +279,6 @@ async function fileExists(file: string): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address();
-      const port = typeof address === 'object' && address ? address.port : 0;
-      server.close(() => resolve(port));
-    });
-  });
 }
 
 async function stopChild(child: ChildProcess): Promise<void> {

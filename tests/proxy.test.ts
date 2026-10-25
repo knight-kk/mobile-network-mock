@@ -40,6 +40,9 @@ test('mitmdump fulfills a route and continues the rest', async (t) => {
         '--show-error',
         '--proxy',
         `http://127.0.0.1:${session.port}`,
+        // The machine's own NO_PROXY would make curl skip the proxy.
+        '--noproxy',
+        '',
         '--cacert',
         session.certPath,
         '--max-time',
@@ -57,6 +60,9 @@ test('mitmdump fulfills a route and continues the rest', async (t) => {
         '--show-error',
         '--proxy',
         `http://127.0.0.1:${session.port}`,
+        // The machine's own NO_PROXY would make curl skip the proxy.
+        '--noproxy',
+        '',
         '--max-time',
         '15',
         `http://127.0.0.1:${upstreamPort}/health`,

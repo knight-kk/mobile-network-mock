@@ -17,7 +17,12 @@
     "src"
   ],
   "scripts": {
+    "build": "esbuild src/index.ts --bundle --format=esm --platform=node --outfile=dist/index.js --external:@e2e-dev/mobile && cp src/addon.py dist/addon.py",
+    "prepublishOnly": "npm run build",
     "test": "node --experimental-strip-types --test tests/*.test.ts"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
   },
   "repository": {
     "type": "git",

@@ -8,7 +8,21 @@ import { startProxy, type ProxyOptions, type ProxySession } from './proxy.ts';
 import { RouteTable } from './router.ts';
 import type { AndroidNetwork } from './types.ts';
 
+export { startProxy } from './proxy.ts';
 export type { ProxyOptions as MobileMockOptions, ProxyOptions as AndroidMockOptions, ProxySession } from './proxy.ts';
+export type {
+  AdbExec,
+  DeviceProxySettings,
+  DeviceProxyState,
+  PreparedProxy,
+  ReverseTunnel,
+} from './android.ts';
+export {
+  clearDeviceProxy,
+  inspectDeviceProxy,
+  readDeviceProxyState,
+  resetDeviceProxy,
+} from './android.ts';
 export type {
   MobileNetwork,
   MobileRequest,
@@ -56,6 +70,12 @@ export { AndroidMockError, MobileMockError } from './errors.ts';
  * apply, check that the certificate is installed correctly; interactive runs
  * (a terminal without `CI` set) detect this failure, open `http://mitm.it`
  * on the device, and wait for Enter so the test can be rerun.
+ *
+ * The proxy setting and the `adb reverse` tunnel live in the device's global
+ * state, so they outlive the run that created them. The session therefore
+ * clears them on `SIGINT`, `SIGTERM`, `SIGHUP` and when the event loop
+ * drains, a later run heals a proxy an earlier run left behind, and
+ * `session.deviceProxyState()` lets a caller check the device at any time.
  */
 export interface NetworkFixtureOptions extends ProxyOptions {
   /** How long `waitForResponse` waits when the call sets no timeout. Default 30 seconds. */
