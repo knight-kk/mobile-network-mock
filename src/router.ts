@@ -356,7 +356,7 @@ function toRequest(incoming: ProxyRequest): AndroidRequest {
   const raw = Buffer.from(incoming.body, 'base64');
   const text = raw.toString('utf8');
   if (Buffer.from(text, 'utf8').equals(raw)) return { ...request, postData: text };
-  return request;
+  return { ...request, postDataBase64: incoming.body };
 }
 
 function toResponse(response: { url: string; status: number; headers: Record<string, string>; body: Buffer }): AndroidResponse {

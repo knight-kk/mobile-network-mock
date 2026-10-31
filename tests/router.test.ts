@@ -111,6 +111,31 @@ test('fulfill reads a fixture file and a request body is exposed as text', async
   assert.equal(decision.headers['content-type'], 'application/json');
 });
 
+test('a binary body is exposed as postDataBase64 with the raw bytes preserved', async () => {
+  // A JPEG SOI marker (0xFF 0xD8) is never lossless UTF-8, like a real
+  // multipart picture upload whose `data` JSON part is ASCII but the image
+  // part is binary.
+  const image = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 'J'.charCodeAt(0), 0x47]);
+  const multipart = Buffer.concat([
+    Buffer.from('--BOUNDARY\r\nContent-Disposition: form-data; name="data"\r\n\r\n{"resource_id":"rid-1"}\r\n', 'utf8'),
+    Buffer.from('--BOUNDARY\r\nContent-Disposition: form-data; name="pic"; filename="pic.jpg"\r\nContent-Type: image/jpeg\r\n\r\n', 'utf8'),
+    image,
+    Buffer.from('\r\n--BOUNDARY--\r\n', 'utf8'),
+  ]);
+  const table = new RouteTable();
+  table.route('**/upload', async (route) => {
+    assert.equal(route.request.postData, undefined);
+    assert.equal(route.request.postDataBase64, multipart.toString('base64'));
+    const raw = Buffer.from(route.request.postDataBase64!, 'base64');
+    assert.ok(raw.subarray(0, 100).toString('utf8').includes('{"resource_id":"rid-1"}'));
+    await route.fulfill({ json: { code: 0 } });
+  });
+  const decision = await table.intercept(
+    request('https://example.com/upload', { method: 'POST', body: multipart.toString('base64') }),
+  );
+  assert.equal(decision.action, 'fulfill');
+});
+
 test('waitForResponse resolves a fulfilled response and a reported one', async () => {
   const table = new RouteTable();
   const pending = table.waitForResponse('**/api/quote', 1_000);

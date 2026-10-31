@@ -53,6 +53,12 @@ export interface AndroidRequest {
   readonly headers: Readonly<Record<string, string>>;
   /** UTF-8 body. Absent when the request has no body or the body is not UTF-8. */
   readonly postData?: string;
+  /**
+   * Base64 of the raw body, provided when the body exists but is not lossless
+   * UTF-8 (multipart uploads, binary payloads). In that case `postData` is
+   * absent because decoding to text would corrupt the bytes.
+   */
+  readonly postDataBase64?: string;
 }
 
 export interface AndroidResponse {
