@@ -123,6 +123,23 @@ export interface ProxyObservedResponse {
   readonly flowId?: string;
 }
 
+/** One parsed part of a `multipart/form-data` request body, for the request log. */
+export interface RequestBodyPart {
+  /** Form field name from the part's Content-Disposition. Empty string when absent. */
+  readonly name: string;
+  /** Original filename for file parts. */
+  readonly filename?: string;
+  /** The part's own Content-Type. */
+  readonly contentType?: string;
+  /** Part payload size in bytes. */
+  readonly size: number;
+  /** Text of a UTF-8 part, up to 2048 bytes per part (longer values are truncated and flagged). */
+  readonly text?: string;
+  readonly truncated?: boolean;
+  /** True when the part payload is not lossless UTF-8 (images, zip, ...). */
+  readonly isBinary?: boolean;
+}
+
 /** One recorded request of an attempt, as returned by `getRequestLog`. */
 export interface RequestLogEntry {
   /** Flow id from mitmproxy, or a fallback `req-<n>` counter id when absent. */
@@ -142,6 +159,8 @@ export interface RequestLogEntry {
   readonly requestBody?: string;
   readonly requestBodyIsBinary?: boolean;
   readonly requestBodyTruncated?: boolean;
+  /** Parsed parts of a multipart/form-data request body. Absent when the body is not multipart or cannot be parsed. */
+  readonly requestBodyParts?: readonly RequestBodyPart[];
   /** True when a route fulfilled the request. */
   readonly mocked: boolean;
   /**

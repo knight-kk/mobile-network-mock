@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { RouteTable } from '../src/router.ts';
-import type { ProxyRequest } from '../src/types.ts';
+import type { ProxyRequest, RequestBodyPart } from '../src/types.ts';
 
 function request(url: string, extra: Partial<ProxyRequest> = {}): ProxyRequest {
   return {
@@ -246,4 +246,203 @@ test('the log keeps at most 2000 entries, drops the oldest, and warns once', asy
   } finally {
     console.warn = originalWarn;
   }
+});
+
+test('multipart form bodies expose parsed parts alongside the flagged binary body', async () => {
+  const table = new RouteTable();
+  table.route('**/upload', async (route) => {
+    await route.fulfill({ json: { ok: true } });
+  });
+  const boundary = '----e2e-part-42';
+  const file = Buffer.from([0x00, 0x01, 0xff, 0xfe, 0x80, 0x8a]); // not valid UTF-8
+  const body = Buffer.concat([
+    Buffer.from(
+      `--${boundary}\r\n` +
+        'Content-Disposition: form-data; name="note"\r\n' +
+        '\r\n' +
+        'hello multipart\r\n' +
+        `--${boundary}\r\n` +
+        'Content-Disposition: form-data; name="file"; filename="photo.png"\r\n' +
+        'Content-Type: image/png\r\n' +
+        '\r\n',
+      'utf8',
+    ),
+    file,
+    Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8'),
+  ]);
+  const decision = await table.intercept(
+    request('https://example.com/upload', {
+      method: 'POST',
+      headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}` },
+      body: body.toString('base64'),
+    }),
+  );
+  assert.equal(decision.action, 'fulfill');
+
+  const entry = table.getRequestLog()[0]!;
+  const parts = entry.requestBodyParts!;
+  assert.equal(parts.length, 2);
+  assert.deepEqual({ ...parts[0]! }, { name: 'note', size: 15, text: 'hello multipart' });
+  assert.deepEqual(
+    { ...parts[1]! },
+    { name: 'file', filename: 'photo.png', contentType: 'image/png', size: 6, isBinary: true },
+  );
+  // Existing body semantics are unchanged: the multipart body stays binary-flagged.
+  assert.equal(entry.requestBody, undefined);
+  assert.equal(entry.requestBodyIsBinary, true);
+  assert.equal(entry.requestBodyTruncated, undefined);
+});
+
+test('a text part keeps at most 2048 bytes and filename* fills in an extended filename', async () => {
+  const table = new RouteTable();
+  const boundary = 'e2e-boundary';
+  // 2100 bytes of three-byte characters: the 2048-byte cut splits the last
+  // character and must back off to a whole one (682 x 3 = 2046 bytes).
+  const body = Buffer.from(
+    `--${boundary}\r\n` +
+      'Content-Disposition: form-data; name="blob"\r\n' +
+      '\r\n' +
+      '€'.repeat(700) +
+      `\r\n--${boundary}\r\n` +
+      "Content-Disposition: form-data; name=data; filename*=UTF-8''%E4%B8%AD.png\r\n" +
+      '\r\n' +
+      'x' +
+      `\r\n--${boundary}--\r\n`,
+    'utf8',
+  );
+  await table.intercept(
+    request('https://example.com/upload', {
+      method: 'POST',
+      headers: { 'Content-Type': `multipart/form-data; boundary="${boundary}"` },
+      body: body.toString('base64'),
+    }),
+  );
+
+  const parts = table.getRequestLog()[0]!.requestBodyParts!;
+  assert.equal(parts.length, 2);
+  assert.equal(parts[0]!.name, 'blob');
+  assert.equal(parts[0]!.size, 2100);
+  assert.equal(parts[0]!.text, '€'.repeat(682));
+  assert.equal(parts[0]!.truncated, true);
+  assert.equal(parts[0]!.isBinary, undefined);
+  assert.equal(parts[1]!.name, 'data');
+  assert.equal(parts[1]!.filename, '中.png');
+  assert.equal(parts[1]!.size, 1);
+  assert.equal(parts[1]!.text, 'x');
+});
+
+test('non-multipart bodies do not produce request parts', async () => {
+  const table = new RouteTable();
+  const send = (url: string, body: string | null, headers: Record<string, string> = {}) =>
+    table.intercept(request(url, { method: 'POST', body, headers }));
+  await send('https://example.com/json', Buffer.from('{"a":1}', 'utf8').toString('base64'));
+  await send('https://example.com/binary', Buffer.from([0xff, 0xd8, 0xff, 0xe0]).toString('base64'));
+  await send('https://example.com/empty', null);
+  await send('https://example.com/other-mime', Buffer.from('x', 'utf8').toString('base64'), {
+    'Content-Type': 'multipart/related; boundary=e2e-boundary',
+  });
+
+  const log = table.getRequestLog();
+  assert.equal(log.length, 4);
+  for (const entry of log) assert.equal(entry.requestBodyParts, undefined);
+});
+
+test('a malformed multipart body is recorded without parts instead of throwing', async () => {
+  const table = new RouteTable();
+  table.route('**/upload', async (route) => {
+    await route.fulfill({ json: { ok: true } });
+  });
+  const headers = { 'Content-Type': 'multipart/form-data; boundary=e2e-boundary' };
+  const send = (body: string) =>
+    table.intercept(
+      request('https://example.com/upload', { method: 'POST', headers, body: Buffer.from(body, 'utf8').toString('base64') }),
+    );
+  // No boundary structure at all.
+  await send('plain text body');
+  // A delimiter that never closes.
+  await send('--e2e-boundary\r\nContent-Disposition: form-data; name="a"\r\n\r\nvalue');
+  // A part without a header/payload separator.
+  await send('--e2e-boundary\r\nno-separator\r\n--e2e-boundary--\r\n');
+
+  const log = table.getRequestLog();
+  assert.equal(log.length, 3);
+  for (const entry of log) {
+    assert.equal(entry.requestBodyParts, undefined);
+    assert.equal(entry.action, 'fulfilled');
+  }
+});
+
+test('whole-body truncation keeps working and parts still come from the full body', async () => {
+  const table = new RouteTable();
+  const boundary = 'e2e-boundary';
+  const part = (name: string, payload: string) =>
+    `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${payload}\r\n`;
+  const utf8Body = Buffer.from(part('big', 'a'.repeat(5000)) + `--${boundary}--\r\n`, 'utf8');
+  await table.intercept(
+    request('https://example.com/text', {
+      method: 'POST',
+      headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}` },
+      body: utf8Body.toString('base64'),
+    }),
+  );
+  const file = Buffer.alloc(6000, 0xff); // binary payload larger than the whole-body log limit
+  const binaryBody = Buffer.concat([
+    Buffer.from(
+      `--${boundary}\r\n` +
+        'Content-Disposition: form-data; name="file"; filename="blob.bin"\r\n' +
+        'Content-Type: application/octet-stream\r\n' +
+        '\r\n',
+      'utf8',
+    ),
+    file,
+    Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8'),
+  ]);
+  await table.intercept(
+    request('https://example.com/binary', {
+      method: 'POST',
+      headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}` },
+      body: binaryBody.toString('base64'),
+    }),
+  );
+
+  const textEntry = table.getRequestLog()[0]!;
+  assert.equal(textEntry.requestBodyTruncated, true);
+  assert.equal(textEntry.requestBody!.length, 4096);
+  assert.ok(textEntry.requestBody!.startsWith(`--${boundary}\r\nContent-Disposition`));
+  const textParts = textEntry.requestBodyParts!;
+  assert.equal(textParts.length, 1);
+  assert.equal(textParts[0]!.size, 5000);
+  assert.equal(textParts[0]!.text, 'a'.repeat(2048));
+  assert.equal(textParts[0]!.truncated, true);
+
+  const binaryEntry = table.getRequestLog()[1]!;
+  const binaryParts = binaryEntry.requestBodyParts!;
+  assert.equal(binaryParts.length, 1);
+  assert.equal(binaryParts[0]!.size, 6000); // parsed from the full body, not the 4KB cut
+  assert.equal(binaryParts[0]!.isBinary, true);
+  // Existing semantics: a binary body is only flagged, whatever its size.
+  assert.equal(binaryEntry.requestBody, undefined);
+  assert.equal(binaryEntry.requestBodyIsBinary, true);
+  assert.equal(binaryEntry.requestBodyTruncated, undefined);
+});
+
+test('request parts are copied into the log snapshot', async () => {
+  const table = new RouteTable();
+  const boundary = 'e2e-boundary';
+  await table.intercept(
+    request('https://example.com/upload', {
+      method: 'POST',
+      headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}` },
+      body: Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="a"\r\n\r\n1\r\n--${boundary}--\r\n`,
+        'utf8',
+      ).toString('base64'),
+    }),
+  );
+
+  const snapshot = table.getRequestLog();
+  (snapshot[0]!.requestBodyParts as RequestBodyPart[]).splice(0);
+  const fresh = table.getRequestLog()[0]!;
+  assert.equal(fresh.requestBodyParts!.length, 1);
+  assert.equal(fresh.requestBodyParts![0]!.name, 'a');
 });

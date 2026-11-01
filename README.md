@@ -104,6 +104,12 @@ being filled:
   \`requestBody\` describe the request. A body over 4 KB is cut to the limit
   and flagged with \`requestBodyTruncated\`; a body that is not UTF-8 is only
   flagged with \`requestBodyIsBinary\`, with no text kept for it.
+- A \`multipart/form-data\` request body is additionally parsed into
+  \`requestBodyParts\`: one record per part with its \`name\`, \`filename\`,
+  \`contentType\`, byte \`size\`, and up to 2048 bytes of UTF-8 \`text\`
+  (\`truncated\` when cut) or an \`isBinary\` flag for file payloads. Parts are
+  parsed from the full body before the 4 KB cut; the field is absent when the
+  body is not multipart or cannot be parsed.
 - \`action\` is \`fulfilled\` when a route answered the request, \`continued\`
   when it went to the network, and \`aborted\`. \`mocked\` is true only for
   fulfilled requests, and \`matchedPattern\` names the route that handled them

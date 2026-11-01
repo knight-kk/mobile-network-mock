@@ -3,6 +3,7 @@ import path from 'node:path';
 
 import { AndroidMockError, asError } from './errors.ts';
 import { samePattern, urlMatches } from './match.ts';
+import { isLosslessUtf8, parseMultipartParts, truncateUtf8Prefix } from './multipart.ts';
 import type {
   AndroidRequest,
   AndroidResponse,
@@ -212,6 +213,9 @@ export class RouteTable {
       ...entry,
       requestHeaders: { ...entry.requestHeaders },
       ...(entry.responseHeaders ? { responseHeaders: { ...entry.responseHeaders } } : {}),
+      ...(entry.requestBodyParts
+        ? { requestBodyParts: entry.requestBodyParts.map((part) => ({ ...part })) }
+        : {}),
     }));
   }
 
@@ -265,7 +269,7 @@ export class RouteTable {
       mocked: false,
       action: 'continued',
     };
-    Object.assign(entry, describeRequestBody(incoming.body));
+    Object.assign(entry, describeRequestBody(incoming.body, incoming.headers));
     this.pushRecord(entry);
     return entry;
   }
@@ -485,12 +489,12 @@ function toRequest(incoming: ProxyRequest): AndroidRequest {
   return { ...request, postDataBase64: incoming.body };
 }
 
-function isLosslessUtf8(raw: Buffer): boolean {
-  return Buffer.from(raw.toString('utf8'), 'utf8').equals(raw);
-}
-
-/** Request body fields for the log: UTF-8 text when lossless, binary flag otherwise, cut past the limit. */
-function describeRequestBody(body: string | null): Partial<MutableLogEntry> {
+/**
+ * Request body fields for the log: UTF-8 text when lossless, binary flag
+ * otherwise, cut past the limit. A multipart body is additionally parsed
+ * into `requestBodyParts` from the full body, before any truncation.
+ */
+function describeRequestBody(body: string | null, headers: Readonly<Record<string, string>>): Partial<MutableLogEntry> {
   if (body === null || body.length === 0) return {};
   let raw: Buffer;
   try {
@@ -499,11 +503,15 @@ function describeRequestBody(body: string | null): Partial<MutableLogEntry> {
     return { requestBodyIsBinary: true };
   }
   if (raw.length === 0) return {};
-  if (!isLosslessUtf8(raw)) return { requestBodyIsBinary: true };
+  // Bodies past the addon's 8 MB cap arrive as null above, so this parse
+  // always sees the complete body.
+  const parts = parseMultipartParts(headerValue(headers, 'content-type'), raw);
+  const recorded = parts ? { requestBodyParts: parts } : {};
+  if (!isLosslessUtf8(raw)) return { requestBodyIsBinary: true, ...recorded };
   if (raw.length > LOG_BODY_LIMIT) {
-    return { requestBody: truncateUtf8Text(raw), requestBodyTruncated: true };
+    return { requestBody: truncateUtf8Prefix(raw, LOG_BODY_LIMIT), requestBodyTruncated: true, ...recorded };
   }
-  return { requestBody: raw.toString('utf8') };
+  return { requestBody: raw.toString('utf8'), ...recorded };
 }
 
 /**
@@ -514,7 +522,7 @@ function describeResponseBody(bytes: Buffer, headers: Readonly<Record<string, st
   if (bytes.length === 0) return {};
   if (!isTextualContentType(headers['content-type'])) return { responseBodyIsBinary: true };
   if (bytes.length > LOG_BODY_LIMIT) {
-    return { responseBody: truncateUtf8Text(bytes), responseBodyTruncated: true };
+    return { responseBody: truncateUtf8Prefix(bytes, LOG_BODY_LIMIT), responseBodyTruncated: true };
   }
   if (!isLosslessUtf8(bytes)) return { responseBodyIsBinary: true };
   return { responseBody: bytes.toString('utf8') };
@@ -533,15 +541,6 @@ const TEXTUAL_TYPES = new Set([
   'application/javascript',
   'application/x-www-form-urlencoded',
 ]);
-
-/** The longest UTF-8-valid prefix within the byte limit, so a cut never splits a code point. */
-function truncateUtf8Text(raw: Buffer): string {
-  for (let end = Math.min(raw.length, LOG_BODY_LIMIT); end > 0; end--) {
-    const slice = raw.subarray(0, end);
-    if (isLosslessUtf8(slice)) return slice.toString('utf8');
-  }
-  return '';
-}
 
 function toResponse(response: { url: string; status: number; headers: Record<string, string>; body: Buffer }): AndroidResponse {
   return {
@@ -587,6 +586,15 @@ function lowerHeaders(headers: Readonly<Record<string, string>>): Record<string,
 function hasHeader(headers: Record<string, string>, name: string): boolean {
   const wanted = name.toLowerCase();
   return Object.keys(headers).some((key) => key.toLowerCase() === wanted);
+}
+
+/** Case-insensitive single header lookup; undefined when absent. */
+function headerValue(headers: Readonly<Record<string, string>>, name: string): string | undefined {
+  const wanted = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === wanted) return value;
+  }
+  return undefined;
 }
 
 function stripHopByHop(headers: Record<string, string>): void {
