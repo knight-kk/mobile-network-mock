@@ -32,6 +32,9 @@ class E2EAndroidMock:
 
     async def request(self, flow: http.HTTPFlow) -> None:
         payload = {
+            # Stable per flow, so the Node side can pair an intercepted request
+            # with the response the proxy later observes.
+            "flow_id": str(flow.id),
             "url": flow.request.url,
             "method": flow.request.method,
             "headers": _headers(flow.request.headers),
@@ -49,6 +52,7 @@ class E2EAndroidMock:
         if flow.metadata.get("e2e_fulfilled") or flow.response is None:
             return
         payload = {
+            "flow_id": str(flow.id),
             "url": flow.request.url,
             "status": flow.response.status_code,
             "headers": _headers(flow.response.headers),

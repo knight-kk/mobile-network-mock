@@ -1,7 +1,7 @@
 import type { ControlServer } from './control.ts';
 import { MobileMockError } from './errors.ts';
 import type { RouteTable } from './router.ts';
-import type { AndroidNetwork, RouteHandler } from './types.ts';
+import type { AndroidNetwork, RequestLogEntry, RouteHandler } from './types.ts';
 
 /** The `network` methods tests call. A handler error fails the next call. */
 export function createNetwork(table: RouteTable, responseTimeout: number, control?: ControlServer): AndroidNetwork {
@@ -21,6 +21,10 @@ export function createNetwork(table: RouteTable, responseTimeout: number, contro
       } catch (error) {
         throw withTlsEvidence(error, control);
       }
+    },
+    getRequestLog(): RequestLogEntry[] {
+      rethrow(table);
+      return table.getRequestLog();
     },
   };
 }

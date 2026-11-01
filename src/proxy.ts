@@ -55,6 +55,12 @@ export interface ProxyOptions {
    * keep a per-project CA instead.
    */
   confdir?: string;
+  /**
+   * Writes the full traffic to a mitmproxy `.flow` file at this path
+   * (`--save-stream-file`), so a run can be replayed or inspected later with
+   * `mitmdump -nr <file>`. Default: disabled.
+   */
+  saveStreamFile?: string;
 }
 
 /**
@@ -72,6 +78,9 @@ export async function startProxy(options: ProxyOptions = {}): Promise<ProxySessi
   const logDir = path.join(cwd, '.e2e', 'logs');
   await mkdir(confdir, { recursive: true });
   await mkdir(logDir, { recursive: true });
+  // mitmdump does not create missing directories for the flow file.
+  const saveStreamFile = options.saveStreamFile ? path.resolve(options.saveStreamFile) : undefined;
+  if (saveStreamFile) await mkdir(path.dirname(saveStreamFile), { recursive: true });
 
   const control = new ControlServer();
   const controlPort = await control.listen();
@@ -88,26 +97,24 @@ export async function startProxy(options: ProxyOptions = {}): Promise<ProxySessi
     }
   };
 
-  const child = spawn(
-    mitmdump,
-    [
-      '--listen-host',
-      '127.0.0.1',
-      '--listen-port',
-      String(port),
-      '--set',
-      `confdir=${confdir}`,
-      '--set',
-      'block_global=false',
-      '--set',
-      'connection_strategy=lazy',
-      '-s',
-      ADDON,
-      '--set',
-      `control_url=http://127.0.0.1:${controlPort}`,
-    ],
-    { stdio: ['ignore', 'pipe', 'pipe'] },
-  );
+  const args = [
+    '--listen-host',
+    '127.0.0.1',
+    '--listen-port',
+    String(port),
+    '--set',
+    `confdir=${confdir}`,
+    '--set',
+    'block_global=false',
+    '--set',
+    'connection_strategy=lazy',
+    '-s',
+    ADDON,
+    '--set',
+    `control_url=http://127.0.0.1:${controlPort}`,
+  ];
+  if (saveStreamFile) args.push('--save-stream-file', saveStreamFile);
+  const child = spawn(mitmdump, args, { stdio: ['ignore', 'pipe', 'pipe'] });
   child.stdout?.on('data', writeLog);
   child.stderr?.on('data', writeLog);
   // A pipe or the child would keep the e2e worker alive after the last test.

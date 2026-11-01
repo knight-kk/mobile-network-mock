@@ -32,6 +32,7 @@ export type {
   AndroidRequest,
   AndroidResponse,
   AndroidRoute,
+  RequestLogEntry,
   RouteContinueOverrides,
   RouteFulfillResponse,
   RouteHandler,

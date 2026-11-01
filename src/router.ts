@@ -10,6 +10,7 @@ import type {
   ProxyDecision,
   ProxyObservedResponse,
   ProxyRequest,
+  RequestLogEntry,
   RouteContinueOverrides,
   RouteFulfillResponse,
   RouteHandler,
@@ -17,6 +18,11 @@ import type {
 
 const FULFILL_KEYS = new Set(['status', 'headers', 'contentType', 'json', 'body', 'path']);
 const CONTINUE_KEYS = new Set(['url', 'method', 'headers', 'postData']);
+
+/** Bodies longer than this are cut in the request log; the device gets them in full. */
+const LOG_BODY_LIMIT = 4 * 1024;
+/** Recorded requests kept per attempt; the oldest are dropped past this. */
+const MAX_LOG_ENTRIES = 2000;
 
 const MIME: Record<string, string> = {
   json: 'application/json',
@@ -48,6 +54,18 @@ interface Waiter {
   readonly reject: (error: Error) => void;
 }
 
+/** Mutable view of a log entry; the public `RequestLogEntry` exposes it readonly. */
+type MutableLogEntry = { -readonly [K in keyof RequestLogEntry]: RequestLogEntry[K] };
+
+/** A `continued` request still waiting for `observeResponse` to record its response. */
+interface PendingResponse {
+  readonly entry: MutableLogEntry;
+  readonly flowId?: string;
+  /** URL a response for this request carries: the continue override, or the request URL. */
+  readonly url: string;
+  readonly startedAtMs: number;
+}
+
 /**
  * Attempt-scoped route stack. Newest route runs first. `continue` leaves the
  * stack; `fallback` tries the route registered before this one.
@@ -55,6 +73,10 @@ interface Waiter {
 export class RouteTable {
   private readonly routes: Registered[] = [];
   private readonly waiters: Waiter[] = [];
+  private readonly log: MutableLogEntry[] = [];
+  private readonly pendingResponses: PendingResponse[] = [];
+  private fallbackIds = 0;
+  private warnedOverflow = false;
   private handlerError: Error | undefined;
   private inflight = 0;
   private idle: (() => void) | undefined;
@@ -75,24 +97,30 @@ export class RouteTable {
   /** Runs the stack for one intercepted request. Always returns a decision the proxy can apply. */
   async intercept(incoming: ProxyRequest): Promise<ProxyDecision> {
     this.inflight++;
+    const startedAtMs = Date.now();
+    const entry = this.startRecord(incoming, startedAtMs);
     try {
       const request = toRequest(incoming);
       const snapshot = this.routes.slice();
       for (const registered of snapshot) {
         if (!urlMatches(registered.pattern, request.url)) continue;
+        const pattern = describePattern(registered.pattern);
         let decision: HandlerDecision;
         try {
           decision = await runHandler(registered, request);
         } catch (error) {
           this.note(asError(error));
+          this.finishAborted(entry, pattern);
           return { action: 'abort' };
         }
         if (decision.kind === 'invalid') {
           this.note(decision.error);
+          this.finishAborted(entry, pattern);
           return { action: 'abort' };
         }
         if (decision.kind === 'fallback') continue;
         if (decision.decision.action === 'fulfill') {
+          this.finishFulfilled(entry, pattern, decision.decision, startedAtMs);
           // The addon does not report a response it synthesized, so waiters
           // hear about it here.
           this.observe({
@@ -101,9 +129,18 @@ export class RouteTable {
             headers: lowerHeaders(decision.decision.headers),
             body: Buffer.from(decision.decision.body, 'base64'),
           });
+          return decision.decision;
         }
+        if (decision.decision.action === 'continue') {
+          this.finishContinued(entry, pattern);
+          this.trackPending(entry, incoming.flowId, decision.decision.url ?? request.url, startedAtMs);
+          return decision.decision;
+        }
+        this.finishAborted(entry, pattern);
         return decision.decision;
       }
+      this.finishContinued(entry, undefined);
+      this.trackPending(entry, incoming.flowId, request.url, startedAtMs);
       return { action: 'continue' };
     } finally {
       this.inflight--;
@@ -124,6 +161,14 @@ export class RouteTable {
       headers: lowerHeaders(observed.headers),
       body,
     });
+    const pending = this.takePending(observed);
+    if (!pending) return;
+    const entry = pending.entry;
+    const headers = lowerHeaders(observed.headers);
+    entry.status = observed.status;
+    entry.responseHeaders = headers;
+    Object.assign(entry, describeResponseBody(body, headers));
+    entry.durationMs = Date.now() - pending.startedAtMs;
   }
 
   waitForResponse(pattern: string | RegExp, timeoutMs: number): Promise<AndroidResponse> {
@@ -157,9 +202,23 @@ export class RouteTable {
     return error;
   }
 
-  /** Drops waiters so a timed-out attempt does not leave a timer behind. */
+  /**
+   * Snapshot copy of every request recorded this attempt, oldest first. The
+   * copy is detached from the table, so a caller can mutate it freely; the
+   * table keeps filling the internal log until the attempt ends.
+   */
+  getRequestLog(): RequestLogEntry[] {
+    return this.log.map((entry) => ({
+      ...entry,
+      requestHeaders: { ...entry.requestHeaders },
+      ...(entry.responseHeaders ? { responseHeaders: { ...entry.responseHeaders } } : {}),
+    }));
+  }
+
+  /** Drops waiters and unmatched pending responses so a timed-out attempt leaves nothing behind. History is kept for the caller to drain. */
   close(): void {
     for (const waiter of this.waiters.splice(0)) clearTimeout(waiter.timer);
+    this.pendingResponses.length = 0;
   }
 
   /** Resolves when no intercept is in the handler. Rejects if one is still running at the deadline. */
@@ -194,6 +253,71 @@ export class RouteTable {
 
   private note(error: Error): void {
     this.handlerError ??= error;
+  }
+
+  private startRecord(incoming: ProxyRequest, startedAtMs: number): MutableLogEntry {
+    const entry: MutableLogEntry = {
+      id: incoming.flowId ?? `req-${++this.fallbackIds}`,
+      startedAt: new Date(startedAtMs).toISOString(),
+      method: incoming.method,
+      url: incoming.url,
+      requestHeaders: lowerHeaders(incoming.headers),
+      mocked: false,
+      action: 'continued',
+    };
+    Object.assign(entry, describeRequestBody(incoming.body));
+    this.pushRecord(entry);
+    return entry;
+  }
+
+  private pushRecord(entry: MutableLogEntry): void {
+    this.log.push(entry);
+    if (this.log.length <= MAX_LOG_ENTRIES) return;
+    this.log.splice(0, this.log.length - MAX_LOG_ENTRIES);
+    if (this.warnedOverflow) return;
+    this.warnedOverflow = true;
+    console.warn(`[mobile-network-mock] the request log passed ${MAX_LOG_ENTRIES} entries; the oldest were dropped`);
+  }
+
+  private trackPending(entry: MutableLogEntry, flowId: string | undefined, url: string, startedAtMs: number): void {
+    this.pendingResponses.push({ entry, flowId, url, startedAtMs });
+  }
+
+  /** Pairs an observed response with the earliest pending request, by flow id first, then by URL. */
+  private takePending(observed: ProxyObservedResponse): PendingResponse | undefined {
+    let index = -1;
+    if (observed.flowId !== undefined) {
+      index = this.pendingResponses.findIndex((pending) => pending.flowId === observed.flowId);
+    }
+    if (index < 0) index = this.pendingResponses.findIndex((pending) => pending.url === observed.url);
+    if (index < 0) return undefined;
+    return this.pendingResponses.splice(index, 1)[0];
+  }
+
+  private finishFulfilled(
+    entry: MutableLogEntry,
+    pattern: string,
+    decision: Extract<ProxyDecision, { action: 'fulfill' }>,
+    startedAtMs: number,
+  ): void {
+    const headers = lowerHeaders(decision.headers);
+    entry.action = 'fulfilled';
+    entry.mocked = true;
+    entry.matchedPattern = pattern;
+    entry.status = decision.status;
+    entry.responseHeaders = headers;
+    Object.assign(entry, describeResponseBody(Buffer.from(decision.body, 'base64'), headers));
+    entry.durationMs = Date.now() - startedAtMs;
+  }
+
+  private finishContinued(entry: MutableLogEntry, pattern: string | undefined): void {
+    entry.action = 'continued';
+    if (pattern !== undefined) entry.matchedPattern = pattern;
+  }
+
+  private finishAborted(entry: MutableLogEntry, pattern: string): void {
+    entry.action = 'aborted';
+    entry.matchedPattern = pattern;
   }
 
   private assertPattern(pattern: string | RegExp): void {
@@ -297,6 +421,9 @@ async function buildFulfill(response: RouteFulfillResponse | undefined): Promise
     if (contentType) headers['content-type'] = contentType;
   }
   stripHopByHop(headers);
+  // Marks the response as mock-synthesized; an explicit `x-mock` from the
+  // caller wins. The device ignores it, the request log and tests read it.
+  if (!hasHeader(headers, 'x-mock')) headers['x-mock'] = 'hit';
   return { action: 'fulfill', status, headers, body: bytes.toString('base64') };
 }
 
@@ -354,9 +481,66 @@ function toRequest(incoming: ProxyRequest): AndroidRequest {
   };
   if (incoming.body === null) return request;
   const raw = Buffer.from(incoming.body, 'base64');
-  const text = raw.toString('utf8');
-  if (Buffer.from(text, 'utf8').equals(raw)) return { ...request, postData: text };
+  if (isLosslessUtf8(raw)) return { ...request, postData: raw.toString('utf8') };
   return { ...request, postDataBase64: incoming.body };
+}
+
+function isLosslessUtf8(raw: Buffer): boolean {
+  return Buffer.from(raw.toString('utf8'), 'utf8').equals(raw);
+}
+
+/** Request body fields for the log: UTF-8 text when lossless, binary flag otherwise, cut past the limit. */
+function describeRequestBody(body: string | null): Partial<MutableLogEntry> {
+  if (body === null || body.length === 0) return {};
+  let raw: Buffer;
+  try {
+    raw = Buffer.from(body, 'base64');
+  } catch {
+    return { requestBodyIsBinary: true };
+  }
+  if (raw.length === 0) return {};
+  if (!isLosslessUtf8(raw)) return { requestBodyIsBinary: true };
+  if (raw.length > LOG_BODY_LIMIT) {
+    return { requestBody: truncateUtf8Text(raw), requestBodyTruncated: true };
+  }
+  return { requestBody: raw.toString('utf8') };
+}
+
+/**
+ * Response body fields for the log. Only a text-like `content-type` is kept
+ * as text; anything else (or text that is not valid UTF-8) is flagged binary.
+ */
+function describeResponseBody(bytes: Buffer, headers: Readonly<Record<string, string>>): Partial<MutableLogEntry> {
+  if (bytes.length === 0) return {};
+  if (!isTextualContentType(headers['content-type'])) return { responseBodyIsBinary: true };
+  if (bytes.length > LOG_BODY_LIMIT) {
+    return { responseBody: truncateUtf8Text(bytes), responseBodyTruncated: true };
+  }
+  if (!isLosslessUtf8(bytes)) return { responseBodyIsBinary: true };
+  return { responseBody: bytes.toString('utf8') };
+}
+
+function isTextualContentType(contentType: string | undefined): boolean {
+  if (!contentType) return false;
+  const base = contentType.split(';', 1)[0]!.trim().toLowerCase();
+  if (base.startsWith('text/')) return true;
+  return base.endsWith('+json') || base.endsWith('+xml') || TEXTUAL_TYPES.has(base);
+}
+
+const TEXTUAL_TYPES = new Set([
+  'application/json',
+  'application/xml',
+  'application/javascript',
+  'application/x-www-form-urlencoded',
+]);
+
+/** The longest UTF-8-valid prefix within the byte limit, so a cut never splits a code point. */
+function truncateUtf8Text(raw: Buffer): string {
+  for (let end = Math.min(raw.length, LOG_BODY_LIMIT); end > 0; end--) {
+    const slice = raw.subarray(0, end);
+    if (isLosslessUtf8(slice)) return slice.toString('utf8');
+  }
+  return '';
 }
 
 function toResponse(response: { url: string; status: number; headers: Record<string, string>; body: Buffer }): AndroidResponse {

@@ -87,6 +87,8 @@ export interface AndroidNetwork {
    * that sends the request. `timeout` is milliseconds.
    */
   waitForResponse(pattern: string | RegExp, options?: { timeout?: number }): Promise<AndroidResponse>;
+  /** Snapshot copy of every request recorded in this attempt, oldest first. */
+  getRequestLog(): RequestLogEntry[];
 }
 
 /** What the mitmproxy addon applies. Bodies are base64. */
@@ -107,6 +109,8 @@ export interface ProxyRequest {
   readonly headers: Readonly<Record<string, string>>;
   /** Base64 body, or null when the request has no body. */
   readonly body: string | null;
+  /** mitmproxy flow id, so the Node side can pair a request with its observed response. */
+  readonly flowId?: string;
 }
 
 export interface ProxyObservedResponse {
@@ -115,6 +119,51 @@ export interface ProxyObservedResponse {
   readonly headers: Readonly<Record<string, string>>;
   /** Base64 body. Empty when the response has no body. */
   readonly body: string;
+  /** mitmproxy flow id of the request this response answers. */
+  readonly flowId?: string;
+}
+
+/** One recorded request of an attempt, as returned by `getRequestLog`. */
+export interface RequestLogEntry {
+  /** Flow id from mitmproxy, or a fallback `req-<n>` counter id when absent. */
+  readonly id: string;
+  /** ISO timestamp when the proxy saw the request. */
+  readonly startedAt: string;
+  /** Request-to-response latency; undefined when no response was observed. */
+  readonly durationMs?: number;
+  readonly method: string;
+  readonly url: string;
+  /** Lower-case header names. */
+  readonly requestHeaders: Readonly<Record<string, string>>;
+  /**
+   * UTF-8 request body; undefined when the body is binary or absent. Bodies
+   * over 4 KB are cut to the limit and flagged with `requestBodyTruncated`.
+   */
+  readonly requestBody?: string;
+  readonly requestBodyIsBinary?: boolean;
+  readonly requestBodyTruncated?: boolean;
+  /** True when a route fulfilled the request. */
+  readonly mocked: boolean;
+  /**
+   * 'fulfilled' | 'continued' | 'aborted'. A continued request with no
+   * observed response keeps status undefined.
+   */
+  readonly action: 'fulfilled' | 'continued' | 'aborted';
+  /**
+   * Description of the route pattern that handled the request; undefined when
+   * it went straight to the network.
+   */
+  readonly matchedPattern?: string;
+  readonly status?: number;
+  /** Lower-case header names. */
+  readonly responseHeaders?: Readonly<Record<string, string>>;
+  /**
+   * UTF-8 response body; undefined when the body is binary or absent. Bodies
+   * over 4 KB are cut to the limit and flagged with `responseBodyTruncated`.
+   */
+  readonly responseBody?: string;
+  readonly responseBodyIsBinary?: boolean;
+  readonly responseBodyTruncated?: boolean;
 }
 
 export type MobileRoute = AndroidRoute;

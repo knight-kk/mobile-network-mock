@@ -9,6 +9,7 @@ Provides a declarative network route API parallel to Playwright / web \`browser.
 - **Declarative Route API**: \`network.route(pattern, handler)\` with \`route.fulfill()\`, \`route.continue()\`, \`route.abort()\`, and \`route.fallback()\`.
 - **Flexible Pattern Matching**: Supports glob patterns (\`*\`, \`**\`) and regular expressions against full request URLs.
 - **Request / Response Waiting**: \`network.waitForResponse(pattern, { timeout })\` to assert API responses.
+- **Request Recording**: \`network.getRequestLog()\` returns every request the proxy saw in the attempt, with mock-synthesized responses marked by an \`x-mock: hit\` header.
 - **No Root Required**: Works on unrooted devices and production images; certificate trust is a one-time manual install and the library prints the exact steps.
 - **Interactive Certificate Assist**: a local run that sees the device reject the proxy certificate pauses the test, opens \`http://mitm.it\` on the device, and waits for you to install the CA and press Enter. CI runs get a plain diagnostic that lists the rejected hosts instead.
 - **Device Proxy That Cannot Leak**: the proxy setting and the \`adb reverse\` tunnel live in the device's global state, so they are cleared on \`SIGINT\`, \`SIGTERM\`, \`SIGHUP\` and on a normal exit, and a later run heals a proxy an earlier run left behind.
@@ -77,6 +78,53 @@ await session.prepareDevice(); // configures adb reverse & proxy settings
 // ... run your tests ...
 
 await session.stop();
+```
+
+## Request Log
+
+The route table records every request the proxy saw, so the test (or an HTML
+report) can read what actually happened once the actions have run:
+
+```ts
+const log = network.getRequestLog();
+for (const entry of log) {
+  console.log(entry.method, entry.url, entry.status, entry.durationMs);
+}
+```
+
+\`getRequestLog()\` returns a snapshot copy of \`RequestLogEntry\` records,
+oldest first, so mutating the result cannot corrupt the log that is still
+being filled:
+
+- \`id\` is the mitmproxy flow id, or a fallback \`req-<n>\` counter id.
+  \`startedAt\` is the ISO timestamp when the proxy saw the request, and
+  \`durationMs\` the request-to-response latency, undefined when no response
+  was observed.
+- \`method\`, \`url\`, \`requestHeaders\` (lower-case names) and
+  \`requestBody\` describe the request. A body over 4 KB is cut to the limit
+  and flagged with \`requestBodyTruncated\`; a body that is not UTF-8 is only
+  flagged with \`requestBodyIsBinary\`, with no text kept for it.
+- \`action\` is \`fulfilled\` when a route answered the request, \`continued\`
+  when it went to the network, and \`aborted\`. \`mocked\` is true only for
+  fulfilled requests, and \`matchedPattern\` names the route that handled them
+  (the \`String()\` form of a RegExp); it is undefined for passthrough
+  traffic.
+- \`status\`, \`responseHeaders\`, \`responseBody\` and the matching binary
+  and truncated flags describe the response, under the same body rules as the
+  request. A continued request whose response never arrives keeps \`status\`
+  undefined.
+- The log keeps the most recent 2000 requests and drops the oldest past that.
+
+A synthesized response also carries an \`x-mock: hit\` header down to the
+device (an \`x-mock\` header the handler sets itself wins), so a report can
+tell mock traffic from real traffic; the app is free to ignore the header.
+
+To keep the raw traffic itself, point \`saveStreamFile\` at a path when
+starting a session, and mitmdump writes the full stream to a \`.flow\` file
+that replays with \`mitmdump -nr <file>\`:
+
+```ts
+const session = await startProxy({ saveStreamFile: ".e2e/logs/traffic.flow" });
 ```
 
 ## Device Proxy Lifecycle
