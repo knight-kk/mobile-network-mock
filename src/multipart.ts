@@ -1,10 +1,14 @@
-import type { RequestBodyPart } from './types.ts';
+import { MobileMockError } from './errors.ts';
+import type { MobileRequest, MultipartPart, RequestBodyPart } from './types.ts';
 
 /**
- * Request-body helpers for the request log: UTF-8 classification, bounded
- * text extraction, and `multipart/form-data` part parsing. Parsing is
- * best-effort — a malformed body only means no parts are recorded, so the
- * log can never break mock traffic.
+ * Request-body helpers for both route handlers and the request log:
+ * UTF-8 classification, bounded text extraction, `multipart/form-data`
+ * parsing, and `application/x-www-form-urlencoded` parsing.
+ *
+ * `parseMultipartParts` (used by the request log) is best-effort and never
+ * throws. `parseMultipart` and `parseFormUrlEncoded` are the public APIs for
+ * route handlers and tests.
  */
 
 /** Per-part text cap in bytes, independent of the 4 KB whole-body log limit. */
@@ -16,8 +20,16 @@ const CRLF = Buffer.from('\r\n', 'utf8');
 const HEADER_END = Buffer.from('\r\n\r\n', 'utf8');
 const CLOSING_DASHES = Buffer.from('--', 'utf8');
 
-/** Mutable view of a part; the public `RequestBodyPart` exposes it readonly. */
-type MutablePart = { -readonly [K in keyof RequestBodyPart]: RequestBodyPart[K] };
+/** Mutable view of a log part; the public `RequestBodyPart` exposes it readonly. */
+type MutableLogPart = { -readonly [K in keyof RequestBodyPart]: RequestBodyPart[K] };
+
+interface RawMultipartPart {
+  readonly name: string;
+  readonly filename?: string;
+  readonly contentType?: string;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly payload: Buffer;
+}
 
 /** True when the bytes decode to UTF-8 and back without change. */
 export function isLosslessUtf8(raw: Buffer): boolean {
@@ -34,7 +46,78 @@ export function truncateUtf8Prefix(raw: Buffer, limit: number): string {
 }
 
 /**
- * Parses a `multipart/form-data` body into its parts for the request log.
+ * Parses a `multipart/form-data` request body for route handlers and tests,
+ * preserving raw binary payload bytes.
+ *
+ * Accepts a `MobileRequest` (preferring `postDataBase64` over `postData` and
+ * reading `content-type` from `request.headers`), a raw `Buffer`, or a UTF-8
+ * `string`. When `contentType` is omitted or lacks a `boundary` parameter,
+ * falls back to inferring the boundary from the first `--<boundary>` line
+ * (matching OkHttp uploads).
+ */
+export function parseMultipart(input: MobileRequest | Buffer | string, contentType?: string): MultipartPart[] {
+  let raw: Buffer;
+  let resolvedContentType = contentType;
+  if (isMobileRequest(input)) {
+    if (input.postDataBase64 !== undefined) {
+      raw = Buffer.from(input.postDataBase64, 'base64');
+    } else if (input.postData !== undefined) {
+      raw = Buffer.from(input.postData, 'utf8');
+    } else {
+      throw new MobileMockError('multipart request has no body');
+    }
+    resolvedContentType ??= headerValue(input.headers, 'content-type');
+  } else if (Buffer.isBuffer(input)) {
+    raw = input;
+  } else {
+    raw = Buffer.from(input, 'utf8');
+  }
+
+  const boundary = extractBoundary(resolvedContentType) ?? boundaryFromBody(raw);
+  if (!boundary) {
+    throw new MobileMockError('failed to parse multipart body: missing boundary');
+  }
+  const parsed = parseRawParts(raw, Buffer.from(`--${boundary}`, 'utf8'));
+  if (!parsed) {
+    throw new MobileMockError('failed to parse multipart body: invalid boundary structure');
+  }
+  return parsed.map((part) => {
+    const body = Buffer.from(part.payload);
+    const result: MultipartPart = {
+      name: part.name,
+      ...(part.filename !== undefined ? { filename: part.filename } : {}),
+      ...(part.contentType !== undefined ? { contentType: part.contentType } : {}),
+      headers: part.headers,
+      body,
+      text: () => body.toString('utf8'),
+    };
+    return result;
+  });
+}
+
+/**
+ * Parses an `application/x-www-form-urlencoded` body into key/value pairs.
+ * Accepts either a `MobileRequest` or a raw body string.
+ */
+export function parseFormUrlEncoded(input: MobileRequest | string): Record<string, string> {
+  const body = isMobileRequest(input) ? (input.postData ?? '') : input;
+  const form: Record<string, string> = {};
+  for (const pair of body.split('&')) {
+    if (pair.length === 0) continue;
+    const eq = pair.indexOf('=');
+    if (eq === -1) {
+      form[decodeFormComponent(pair)] = '';
+      continue;
+    }
+    const key = decodeFormComponent(pair.slice(0, eq));
+    const value = decodeFormComponent(pair.slice(eq + 1));
+    form[key] = value;
+  }
+  return form;
+}
+
+/**
+ * Parses a `multipart/form-data` body into its summarized parts for the request log.
  * Returns undefined when the content type is not `multipart/form-data` or
  * the body does not follow the boundary structure. Never throws.
  */
@@ -45,10 +128,30 @@ export function parseMultipartParts(
   const boundary = extractBoundary(contentType);
   if (!boundary) return undefined;
   try {
-    return parseParts(raw, Buffer.from(`--${boundary}`, 'utf8'));
+    const parsed = parseRawParts(raw, Buffer.from(`--${boundary}`, 'utf8'));
+    if (!parsed) return undefined;
+    return parsed.map((part) => {
+      const entry: MutableLogPart = {
+        name: part.name,
+        size: part.payload.length,
+      };
+      if (part.filename) entry.filename = part.filename;
+      if (part.contentType) entry.contentType = part.contentType;
+      Object.assign(entry, describePayload(part.payload));
+      return entry;
+    });
   } catch {
     return undefined;
   }
+}
+
+/** Falls back to inferring the boundary from the leading `--<boundary>` line. */
+export function boundaryFromBody(raw: Buffer): string | undefined {
+  const end = raw.indexOf(CRLF);
+  if (end <= 2) return undefined;
+  const firstLine = raw.subarray(0, end).toString('latin1');
+  if (!firstLine.startsWith('--') || firstLine.endsWith('--')) return undefined;
+  return firstLine.slice(2);
 }
 
 /** The boundary parameter of a `multipart/form-data` content type, quotes stripped. */
@@ -73,9 +176,9 @@ function extractBoundary(contentType: string | undefined): string | undefined {
  * delimiter to the CRLF before the next, and the closing `--boundary--`
  * terminator must be present for the structure to count as complete.
  */
-function parseParts(raw: Buffer, delimiter: Buffer): readonly RequestBodyPart[] | undefined {
+function parseRawParts(raw: Buffer, delimiter: Buffer): RawMultipartPart[] | undefined {
   const stops = boundaryStops(raw, delimiter);
-  const parts: RequestBodyPart[] = [];
+  const parts: RawMultipartPart[] = [];
   let closed = false;
   for (let i = 0; i < stops.length; i++) {
     const after = stops[i]! + delimiter.length;
@@ -111,22 +214,20 @@ function hasBytes(raw: Buffer, at: number, bytes: Buffer): boolean {
 }
 
 /** One part = headers, a blank line, then the payload, all within the content slice. */
-function parsePart(content: Buffer): RequestBodyPart | undefined {
+function parsePart(content: Buffer): RawMultipartPart | undefined {
   const headerEnd = content.indexOf(HEADER_END);
   if (headerEnd < 0) return undefined;
   const headers = parseHeaders(content.subarray(0, headerEnd).toString('utf8'));
   const disposition = headers['content-disposition'] ?? '';
   const payload = content.subarray(headerEnd + HEADER_END.length);
 
-  const part: MutablePart = {
+  const part: RawMultipartPart = {
     name: dispositionParam(disposition, 'name') ?? '',
-    size: payload.length,
+    filename: dispositionFilename(disposition),
+    contentType: headers['content-type'],
+    headers,
+    payload,
   };
-  const filename = dispositionFilename(disposition);
-  if (filename) part.filename = filename;
-  const contentType = headers['content-type'];
-  if (contentType) part.contentType = contentType;
-  Object.assign(part, describePayload(payload));
   return part;
 }
 
@@ -181,4 +282,27 @@ function decodeRfc5987(value: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+function decodeFormComponent(value: string): string {
+  return decodeURIComponent(value.replace(/\+/g, ' '));
+}
+
+function headerValue(headers: Readonly<Record<string, string>>, name: string): string | undefined {
+  const wanted = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === wanted) return value;
+  }
+  return undefined;
+}
+
+function isMobileRequest(input: unknown): input is MobileRequest {
+  return (
+    typeof input === 'object' &&
+    input !== null &&
+    !Buffer.isBuffer(input) &&
+    'headers' in input &&
+    'url' in input &&
+    'method' in input
+  );
 }

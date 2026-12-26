@@ -1,57 +1,29 @@
 import { test as base } from '@e2e-dev/mobile';
 
 import { createAdb } from './android.ts';
-import { AndroidMockError, MobileMockError, asError } from './errors.ts';
+import { MobileMockError, asError } from './errors.ts';
 import { interactiveDefault, withCertAssist } from './interactive.ts';
 import { createNetwork } from './network.ts';
 import { startProxy, type ProxyOptions, type ProxySession } from './proxy.ts';
 import { RouteTable } from './router.ts';
-import type { AndroidNetwork } from './types.ts';
+import type { MobileNetwork, RequestLogEntry } from './types.ts';
 
-export { startProxy } from './proxy.ts';
-export type { ProxyOptions as MobileMockOptions, ProxyOptions as AndroidMockOptions, ProxySession } from './proxy.ts';
-export type {
-  AdbExec,
-  DeviceProxySettings,
-  DeviceProxyState,
-  PreparedProxy,
-  ReverseTunnel,
-} from './android.ts';
-export {
-  clearDeviceProxy,
-  inspectDeviceProxy,
-  readDeviceProxyState,
-  resetDeviceProxy,
-} from './android.ts';
-export type {
-  MobileNetwork,
-  MobileRequest,
-  MobileResponse,
-  MobileRoute,
-  AndroidNetwork,
-  AndroidRequest,
-  AndroidResponse,
-  AndroidRoute,
-  RequestLogEntry,
-  RequestBodyPart,
-  RouteContinueOverrides,
-  RouteFulfillResponse,
-  RouteHandler,
-} from './types.ts';
-export { AndroidMockError, MobileMockError } from './errors.ts';
+export * from './standalone.ts';
+
+/** Timing metadata passed to `onRequestLog`. */
+export interface RequestLogContext {
+  readonly startedAt: string;
+  readonly finishedAt: string;
+}
 
 /**
- * Android stand-in for the web `browser.route` fixture.
+ * Options for `mobileNetwork` / `androidNetwork` / `createMobileTest`.
  *
- * The device's HTTP(S) traffic goes through mitmproxy. Register a handler
- * with `network.route` the same way a browser test uses `browser.route`:
- * the newest route runs first, and the handler calls exactly one of
- * `fulfill`, `continue`, `fallback`, or `abort`. A string pattern is a glob
- * (`*` stays in one path segment, `**` crosses segments). A RegExp is tested
- * against the full URL as well.
+ * Currently Android-first: physical Android devices and emulators are
+ * supported without root. iOS Simulator support is on the roadmap.
  *
  * ```ts
- * import { test } from '../android-mock/index.ts';
+ * import { test } from 'mobile-network-mock';
  * import { expect } from 'e2e';
  *
  * test('checkout shows the mocked quote', { platforms: ['android'] }, async ({ app, screen, network }) => {
@@ -62,22 +34,6 @@ export { AndroidMockError, MobileMockError } from './errors.ts';
  *   await expect(screen.getByText('$42.00')).toBeVisible();
  * });
  * ```
- *
- * The device does not need to be rooted. `prepareDevice` points the device
- * at the proxy and prints how to trust the mitmproxy CA once; this library
- * only mocks traffic, it does not install certificates. Apps on Android 7+
- * ignore user CAs unless the build under test opts in, and pinned
- * certificates bypass the CA. Call `app.open()` or `app.restart()` after
- * registering routes so the process picks up the proxy. If mocks do not
- * apply, check that the certificate is installed correctly; interactive runs
- * (a terminal without `CI` set) detect this failure, open `http://mitm.it`
- * on the device, and wait for Enter so the test can be rerun.
- *
- * The proxy setting and the `adb reverse` tunnel live in the device's global
- * state, so they outlive the run that created them. The session therefore
- * clears them on `SIGINT`, `SIGTERM`, `SIGHUP` and when the event loop
- * drains, a later run heals a proxy an earlier run left behind, and
- * `session.deviceProxyState()` lets a caller check the device at any time.
  */
 export interface NetworkFixtureOptions extends ProxyOptions {
   /** How long `waitForResponse` waits when the call sets no timeout. Default 30 seconds. */
@@ -88,6 +44,14 @@ export interface NetworkFixtureOptions extends ProxyOptions {
    * Default: enabled only when stdin and stdout are TTYs and `CI` is unset.
    */
   interactive?: boolean;
+  /**
+   * Called after each test's network fixture finishes with a snapshot copy of
+   * every request recorded during that attempt.
+   *
+   * Wrap your callback in `try/catch` if logging errors should not fail a
+   * passing test.
+   */
+  onRequestLog?: (entries: RequestLogEntry[], context: RequestLogContext) => void | Promise<void>;
 }
 
 let singleton: Promise<ProxySession> | undefined;
@@ -100,17 +64,35 @@ function sessionFor(options?: NetworkFixtureOptions): Promise<ProxySession> {
   return singleton;
 }
 
-/** Fixture body. Pass it to `test.extend`, or use the `test` exported here. */
-export async function androidNetwork(
+/**
+ * Stops the shared proxy session managed by the `@e2e-dev/mobile` fixture and
+ * clears the device's global proxy and reverse tunnel. Safe to call when no
+ * proxy session is running or multiple times.
+ */
+export async function stopProxy(): Promise<void> {
+  const current = singleton;
+  singleton = undefined;
+  if (!current) return;
+  const session = await current.catch(() => undefined);
+  if (!session) return;
+  await session.stop();
+}
+
+/**
+ * Fixture body for `test.extend`. Prefer `createMobileTest(options)` when you
+ * also want automatic worker teardown before `e2e` calls `process.exit()`.
+ */
+export async function mobileNetwork(
   fixtures: { platform: string },
-  use: (network: AndroidNetwork) => Promise<void>,
+  use: (network: MobileNetwork) => Promise<void>,
   options?: NetworkFixtureOptions,
 ): Promise<void> {
   if (fixtures.platform !== 'android') {
-    throw new AndroidMockError(
-      `the network fixture drives an Android device. This target's platform is ${fixtures.platform}.`,
+    throw new MobileMockError(
+      `the network fixture currently supports Android only (iOS is on the roadmap). This target's platform is ${fixtures.platform}.`,
     );
   }
+  const startedAt = new Date().toISOString();
   const session = await sessionFor(options);
   const prepared = await session.prepareDevice(options?.serial);
   const table = new RouteTable();
@@ -119,7 +101,7 @@ export async function androidNetwork(
   const network =
     options?.interactive ?? interactiveDefault()
       ? withCertAssist(plain, {
-          adb: createAdb(),
+          adb: createAdb(options?.adb),
           serial: prepared.serial,
           certPath: session.certPath,
           control: session.control,
@@ -141,23 +123,55 @@ export async function androidNetwork(
     }
     table.close();
     const handlerError = table.takeError();
+    let logError: unknown;
+    if (options?.onRequestLog) {
+      try {
+        await options.onRequestLog(table.getRequestLog(), {
+          startedAt,
+          finishedAt: new Date().toISOString(),
+        });
+      } catch (error) {
+        logError = error;
+      }
+    }
     if (useError === undefined) {
       if (handlerError) throw handlerError;
       if (drainError) throw drainError;
+      if (logError !== undefined) throw logError;
     }
   }
 }
 
-export const test = base.extend<{ network: AndroidNetwork }>({
-  network: async ({ platform }, use) => {
-    await androidNetwork({ platform }, use);
-  },
-});
+/** Backward-compatible alias for `mobileNetwork`. */
+export const androidNetwork = mobileNetwork;
+
+/**
+ * Builds an `@e2e-dev/mobile` `test` object with the `network` fixture and a
+ * worker-scoped auto-teardown that runs `stopProxy()` before the `e2e` worker
+ * calls `process.exit()`, preventing leaked device proxies.
+ */
+export function createMobileTest(options?: NetworkFixtureOptions) {
+  return base.extend<{ network: MobileNetwork }, { _mobileProxyLifecycle: void }>({
+    _mobileProxyLifecycle: [
+      async ({}, use) => {
+        try {
+          await use();
+        } finally {
+          await stopProxy();
+        }
+      },
+      { scope: 'worker', auto: true },
+    ],
+    network: async ({ platform }, use) => {
+      await mobileNetwork({ platform }, use, options);
+    },
+  });
+}
+
+export const test = createMobileTest();
 
 export const describe = test.describe;
 export const beforeEach = test.beforeEach;
 export const afterEach = test.afterEach;
 export const beforeAll = test.beforeAll;
 export const afterAll = test.afterAll;
-
-export const mobileNetwork = androidNetwork;

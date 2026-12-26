@@ -123,6 +123,38 @@ export interface ProxyObservedResponse {
   readonly flowId?: string;
 }
 
+/** One parsed part returned by `parseMultipart`, preserving the raw payload bytes. */
+export interface MultipartPart {
+  /** Form field name from the part's Content-Disposition. Empty string when absent. */
+  readonly name: string;
+  /** Original filename for file parts (supports plain `filename` and RFC 5987 `filename*`). */
+  readonly filename?: string;
+  /** The part's own Content-Type. */
+  readonly contentType?: string;
+  /** Part headers with lower-case names. */
+  readonly headers: Readonly<Record<string, string>>;
+  /** Raw payload bytes of the part. */
+  readonly body: Buffer;
+  /** Decodes `body` as UTF-8 text. */
+  text(): string;
+}
+
+/** Options for `session.createNetwork()`. */
+export interface StandaloneNetworkOptions {
+  /** Default timeout for `waitForResponse` in milliseconds. Default: 30000. */
+  responseTimeout?: number;
+  /** Enable interactive certificate assist on TLS failure. Default: TTY without CI. */
+  interactive?: boolean;
+}
+
+/** Standalone network mock handle returned by `session.createNetwork()`. */
+export interface StandaloneNetwork extends MobileNetwork {
+  /** Deactivates this route table, drains in-flight handlers, and closes waiters. */
+  close(): Promise<void>;
+  /** Enables `await using network = session.createNetwork()`. */
+  [Symbol.asyncDispose](): Promise<void>;
+}
+
 /** One parsed part of a `multipart/form-data` request body, for the request log. */
 export interface RequestBodyPart {
   /** Form field name from the part's Content-Disposition. Empty string when absent. */

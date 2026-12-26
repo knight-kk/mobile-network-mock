@@ -1,32 +1,51 @@
 {
   "name": "mobile-network-mock",
-  "version": "0.1.0",
-  "description": "Network mock and request interception for mobile end-to-end testing",
+  "version": "0.2.0",
+  "description": "Network mock and request interception for mobile end-to-end testing (Android-first)",
   "type": "module",
   "main": "./dist/index.js",
-  "types": "./src/index.ts",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "types": "./src/index.ts",
+      "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
       "default": "./dist/index.js"
+    },
+    "./standalone": {
+      "types": "./dist/standalone.d.ts",
+      "import": "./dist/standalone.js",
+      "default": "./dist/standalone.js"
     }
   },
   "files": [
     "dist",
-    "src"
+    "README.zh-CN.md",
+    "CHANGELOG.md"
   ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "scripts": {
-    "build": "esbuild src/index.ts --bundle --format=esm --platform=node --outfile=dist/index.js --external:@e2e-dev/mobile && cp src/addon.py dist/addon.py",
-    "prepublishOnly": "npm run build",
-    "test": "node --experimental-strip-types --test tests/*.test.ts"
+    "clean": "rm -rf dist",
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs",
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build"
   },
   "devDependencies": {
-    "esbuild": "^0.25.0"
+    "@e2e-dev/mobile": "^0.13.1",
+    "@types/node": "^22.15.0",
+    "e2e": "^0.26.1",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
   },
   "repository": {
     "type": "git",
     "url": "https://github.com/knight-kk/mobile-network-mock.git"
+  },
+  "homepage": "https://github.com/knight-kk/mobile-network-mock#readme",
+  "bugs": {
+    "url": "https://github.com/knight-kk/mobile-network-mock/issues"
   },
   "keywords": [
     "mobile",
@@ -38,7 +57,7 @@
     "mitmproxy",
     "mock"
   ],
-  "author": "wkk",
+  "author": "knight-kk",
   "license": "MIT",
   "peerDependencies": {
     "@e2e-dev/mobile": ">=0.9.0"

@@ -44,26 +44,67 @@ export function createAdb(bin = resolveAdbBin()): AdbExec {
   };
 }
 
-/** Serials in the `device` state. Offline and unauthorized rows are left out. */
-export function deviceSerials(adbDevicesOutput: string): string[] {
-  const serials: string[] = [];
-  for (const line of adbDevicesOutput.split('\n')) {
-    const match = /^(\S+)\s+device(?:\s|$)/.exec(line.trim());
-    if (match) serials.push(match[1]!);
-  }
-  return serials;
+/** Online device entry parsed from `adb devices` or `adb devices -l`. */
+export interface AdbDeviceInfo {
+  /** adb serial (USB serial, `ip:port`, or wireless TLS serial). */
+  readonly serial: string;
+  /** Device model name from `model:<name>`, when present in `adb devices -l`. */
+  readonly model?: string;
 }
 
-export async function resolveSerial(adb: AdbExec, explicit?: string): Promise<string> {
-  if (explicit) return explicit;
-  if (process.env.ANDROID_SERIAL) return process.env.ANDROID_SERIAL;
-  const listed = deviceSerials(await adb.run(['devices']));
-  if (listed.length === 1) return listed[0]!;
+/** Parses online rows (`device` state only) from `adb devices` or `adb devices -l`. */
+export function parseAdbDevices(adbDevicesOutput: string): AdbDeviceInfo[] {
+  const devices: AdbDeviceInfo[] = [];
+  for (const rawLine of adbDevicesOutput.split('\n')) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('List of devices')) continue;
+    const match = /^(\S+)\s+device(?:\s+(.*))?$/.exec(line);
+    if (!match) continue;
+    const serial = match[1]!;
+    const attrs = match[2] ?? '';
+    const model = /\bmodel:(\S+)/.exec(attrs)?.[1];
+    devices.push(model ? { serial, model } : { serial });
+  }
+  return devices;
+}
+
+/** Serials in the `device` state. Offline and unauthorized rows are left out. */
+export function deviceSerials(adbDevicesOutput: string): string[] {
+  return parseAdbDevices(adbDevicesOutput).map((device) => device.serial);
+}
+
+function formatDeviceList(devices: readonly AdbDeviceInfo[]): string {
+  return devices.map((device) => (device.model ? `${device.serial} (${device.model})` : device.serial)).join(', ');
+}
+
+export async function resolveSerial(adb: AdbExec, explicit?: string, device?: string): Promise<string> {
+  const wantedSerial = explicit?.trim() || process.env.ANDROID_SERIAL?.trim();
+  if (wantedSerial) return wantedSerial;
+
+  const listed = parseAdbDevices(await adb.run(['devices', '-l']));
+  const wantedDevice = device?.trim() || process.env.E2E_ANDROID_DEVICE?.trim();
+  if (wantedDevice) {
+    const matched = listed.filter((entry) => entry.model === wantedDevice);
+    if (matched.length === 1) return matched[0]!.serial;
+    if (matched.length > 1) {
+      throw new AndroidMockError(
+        `more than one Android device matches model "${wantedDevice}" (${matched.map((entry) => entry.serial).join(', ')}). ` +
+          'Set ANDROID_SERIAL or pass serial.',
+      );
+    }
+    const available = listed.length > 0 ? ` Connected: ${formatDeviceList(listed)}.` : ' No Android device is connected.';
+    throw new AndroidMockError(
+      `no Android device matches model "${wantedDevice}". Check \`adb devices -l\` for the model field.${available}`,
+    );
+  }
+
+  if (listed.length === 1) return listed[0]!.serial;
   if (listed.length === 0) {
     throw new AndroidMockError('no Android device is connected. Boot an emulator, or pass a serial.');
   }
   throw new AndroidMockError(
-    `more than one Android device is connected (${listed.join(', ')}). Set ANDROID_SERIAL or pass serial.`,
+    `more than one Android device is connected (${formatDeviceList(listed)}). ` +
+      'Set ANDROID_SERIAL or E2E_ANDROID_DEVICE, or pass serial/device.',
   );
 }
 
@@ -369,6 +410,8 @@ export interface PreparedProxy {
 
 export interface PrepareDeviceOptions {
   readonly serial?: string;
+  /** Device model name (from `adb devices -l` `model:`). Default: `E2E_ANDROID_DEVICE`. */
+  readonly device?: string;
   readonly certPath: string;
   readonly port: number;
   /**
@@ -392,7 +435,7 @@ export async function prepareDevice(
   adb: AdbExec,
   options: PrepareDeviceOptions,
 ): Promise<PreparedProxy> {
-  const serial = await resolveSerial(adb, options.serial);
+  const serial = await resolveSerial(adb, options.serial, options.device);
   const qemu = await adb.run(['shell', 'getprop', 'ro.kernel.qemu'], { serial, allowFail: true });
   const boot = await adb.run(['shell', 'getprop', 'ro.boot.qemu'], { serial, allowFail: true });
   const emulator = isEmulator(serial, `${qemu}${boot}`);
@@ -457,13 +500,26 @@ export async function prepareDevice(
 export async function inspectDeviceProxy(
   serial?: string,
   adb: AdbExec = createAdb(),
+  device?: string,
 ): Promise<DeviceProxyState> {
-  const target = await resolveSerial(adb, serial);
+  const target = await resolveSerial(adb, serial, device);
   return readDeviceProxyState(adb, target);
 }
 
-/** Removes a device-wide proxy and the tunnels this library created. */
-export async function resetDeviceProxy(serial?: string, adb: AdbExec = createAdb()): Promise<void> {
-  const target = await resolveSerial(adb, serial);
-  await clearDeviceProxy(adb, target);
+/**
+ * Removes a device-wide proxy and the tunnels this library created.
+ *
+ * Also removes the active loopback reverse tunnel referenced by the device's
+ * current `http_proxy` setting, even if the proxy process is still listening.
+ */
+export async function resetDeviceProxy(
+  serial?: string,
+  adb: AdbExec = createAdb(),
+  device?: string,
+): Promise<void> {
+  const target = await resolveSerial(adb, serial, device);
+  const state = await readDeviceProxyState(adb, target);
+  const endpoint = parseProxyEndpoint(state.httpProxy);
+  const port = endpoint && isLoopbackHost(endpoint.host) ? endpoint.port : undefined;
+  await clearDeviceProxy(adb, target, { port });
 }

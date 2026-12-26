@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+  dist-smoke:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [20, 22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Verify declaration files have no .ts relative imports
+        run: |
+          if grep -rnE "from\s+['\"]\.\.?/[^'\"]+\.ts['\"]" dist/*.d.ts; then
+            echo "Found unrewritten .ts relative imports in dist/*.d.ts"
+            exit 1
+          fi
+      - name: Verify standalone entrypoint has zero @e2e-dev/mobile dependency
+        run: |
+          if grep -q "@e2e-dev/mobile" dist/standalone.js dist/standalone.d.ts; then
+            echo "standalone entrypoint must not reference @e2e-dev/mobile"
+            exit 1
+          fi
+          rm -rf node_modules/@e2e-dev
+          node --input-type=module -e "import('./dist/standalone.js').then((m) => { if (!m.startProxy || !m.parseMultipart) throw new Error('missing exports'); console.log('standalone OK:', Object.keys(m).sort().join(', ')); })"
+      - name: Verify npm package contents
+        run: npm pack --dry-run

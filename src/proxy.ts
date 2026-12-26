@@ -16,9 +16,13 @@ import {
   type PreparedProxy,
 } from './android.ts';
 import { ControlServer } from './control.ts';
-import { AndroidMockError } from './errors.ts';
+import { AndroidMockError, asError } from './errors.ts';
+import { interactiveDefault, withCertAssist } from './interactive.ts';
 import { installExitHandlers } from './lifecycle.ts';
 import { canConnect, freePort } from './net.ts';
+import { createNetwork } from './network.ts';
+import { RouteTable } from './router.ts';
+import type { StandaloneNetwork, StandaloneNetworkOptions } from './types.ts';
 
 const ADDON = fileURLToPath(new URL('./addon.py', import.meta.url));
 
@@ -28,6 +32,8 @@ export interface ProxySession {
   readonly certPath: string;
   /** Points the device at this proxy once. Later calls reuse the same device setup. */
   prepareDevice(serial?: string): Promise<PreparedProxy>;
+  /** Creates a standalone high-level route session wired to this proxy's control plane. */
+  createNetwork(options?: StandaloneNetworkOptions): StandaloneNetwork;
   /** The device's current proxy settings and reverse tunnels. */
   deviceProxyState(): Promise<DeviceProxyState>;
   /** Removes the proxy this session installed, without stopping mitmdump. */
@@ -44,6 +50,8 @@ export interface ProxyOptions {
   adb?: string;
   /** Device serial. Default: `ANDROID_SERIAL`, or the only connected device. */
   serial?: string;
+  /** Device model name (from `adb devices -l` `model:`). Default: `E2E_ANDROID_DEVICE`. */
+  device?: string;
   /** Listen port. Default: an ephemeral port. */
   port?: number;
   /** Directory for the `.e2e` log folder. Default: the working directory. */
@@ -219,6 +227,7 @@ export async function startProxy(options: ProxyOptions = {}): Promise<ProxySessi
       if (prepared) return Promise.resolve(prepared);
       preparing ??= prepareDevice(adb, {
         serial: wanted,
+        device: wanted ? undefined : options.device,
         certPath: session.certPath,
         port,
       }).then(
@@ -234,12 +243,48 @@ export async function startProxy(options: ProxyOptions = {}): Promise<ProxySessi
       );
       return preparing;
     },
+    createNetwork(networkOptions) {
+      const table = new RouteTable();
+      control.activate(table);
+      const plain = createNetwork(table, networkOptions?.responseTimeout ?? 30_000, control);
+      const active =
+        (networkOptions?.interactive ?? interactiveDefault()) && prepared
+          ? withCertAssist(plain, {
+              adb,
+              serial: prepared.serial,
+              certPath: session.certPath,
+              control,
+            })
+          : plain;
+      let closePromise: Promise<void> | undefined;
+      const close = (): Promise<void> => {
+        closePromise ??= (async () => {
+          control.deactivate(table);
+          let drainError: Error | undefined;
+          try {
+            await table.drain(5_000);
+          } catch (error) {
+            drainError = asError(error);
+          }
+          table.close();
+          const handlerError = table.takeError();
+          if (handlerError) throw handlerError;
+          if (drainError) throw drainError;
+        })();
+        return closePromise;
+      };
+      return {
+        ...active,
+        close,
+        [Symbol.asyncDispose]: close,
+      };
+    },
     async deviceProxyState() {
-      const serial = prepared?.serial ?? (await resolveSerial(adb, options.serial));
+      const serial = prepared?.serial ?? (await resolveSerial(adb, options.serial, options.device));
       return readDeviceProxyState(adb, serial);
     },
     async clearDeviceProxy() {
-      const serial = prepared?.serial ?? (await resolveSerial(adb, options.serial));
+      const serial = prepared?.serial ?? (await resolveSerial(adb, options.serial, options.device));
       await clearProxyOnDevice(adb, serial, { port });
       // The device no longer points at this proxy, so the next
       // `prepareDevice` has to set it up again.

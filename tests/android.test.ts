@@ -8,11 +8,14 @@ import {
   deviceSerials,
   inspectProxyHealth,
   isEmulator,
+  parseAdbDevices,
   parseReverseTunnels,
   prepareDevice,
   proxyHost,
   proxySettingArgs,
   readDeviceProxyState,
+  resetDeviceProxy,
+  resolveSerial,
   restoreDeviceProxy,
   type AdbExec,
 } from '../src/android.ts';
@@ -36,7 +39,7 @@ function createFakeAdb(
       calls.push([...args]);
       serials.push(runOptions?.serial);
       const joined = args.join(' ');
-      if (joined === 'devices') return options.devices ?? 'device-1\tdevice\n';
+      if (joined === 'devices' || joined === 'devices -l') return options.devices ?? 'device-1\tdevice\n';
       if (joined.startsWith('shell settings get ')) return settings[args[4]!] ?? 'null';
       if (joined === 'reverse --list') return options.reverseList ?? '';
       return '';
@@ -219,4 +222,75 @@ test('preparing a device clears the proxy an earlier run left behind', async () 
   assert.ok(configured > cleared, 'the stale proxy is cleared before the new one is set');
   assert.equal(prepared.serial, 'device-1');
   assert.equal(prepared.previousProxy?.httpProxy, '127.0.0.1:51548');
+});
+
+test('parseAdbDevices extracts serial and model for online devices only', () => {
+  const output = [
+    'List of devices attached',
+    'emulator-5554          device product:sdk_gphone64_arm64 model:Pixel_8 transport_id:1',
+    '192.168.1.5:5555       device product:pl1 model:PLY110 transport_id:2',
+    'adb-old                offline model:OLD',
+    'usb-unauth             unauthorized model:UNAUTH',
+  ].join('\n');
+  assert.deepEqual(parseAdbDevices(output), [
+    { serial: 'emulator-5554', model: 'Pixel_8' },
+    { serial: '192.168.1.5:5555', model: 'PLY110' },
+  ]);
+});
+
+test('resolveSerial matches device model, env var, and formats multi-device errors', async () => {
+  const savedSerial = process.env.ANDROID_SERIAL;
+  const savedDevice = process.env.E2E_ANDROID_DEVICE;
+  delete process.env.ANDROID_SERIAL;
+  delete process.env.E2E_ANDROID_DEVICE;
+
+  try {
+    const devices = [
+      'List of devices attached',
+      'emulator-5554  device model:Pixel_8',
+      'usb-ply        device model:PLY110',
+    ].join('\n');
+    const { adb } = createFakeAdb({ devices });
+
+    assert.equal(await resolveSerial(adb, undefined, 'PLY110'), 'usb-ply');
+
+    process.env.E2E_ANDROID_DEVICE = 'Pixel_8';
+    assert.equal(await resolveSerial(adb), 'emulator-5554');
+    delete process.env.E2E_ANDROID_DEVICE;
+
+    await assert.rejects(
+      () => resolveSerial(adb, undefined, 'MissingModel'),
+      /no Android device matches model "MissingModel".*emulator-5554 \(Pixel_8\).*usb-ply \(PLY110\)/,
+    );
+
+    await assert.rejects(
+      () => resolveSerial(adb),
+      /more than one Android device is connected \(emulator-5554 \(Pixel_8\), usb-ply \(PLY110\)\)/,
+    );
+
+    const dup = createFakeAdb({
+      devices: 'a\tdevice model:Pixel_8\nb\tdevice model:Pixel_8\n',
+    });
+    await assert.rejects(
+      () => resolveSerial(dup.adb, undefined, 'Pixel_8'),
+      /more than one Android device matches model "Pixel_8" \(a, b\)/,
+    );
+  } finally {
+    if (savedSerial === undefined) delete process.env.ANDROID_SERIAL;
+    else process.env.ANDROID_SERIAL = savedSerial;
+    if (savedDevice === undefined) delete process.env.E2E_ANDROID_DEVICE;
+    else process.env.E2E_ANDROID_DEVICE = savedDevice;
+  }
+});
+
+test('resetDeviceProxy removes the active loopback reverse tunnel even when port is still listed', async () => {
+  const { adb, calls } = createFakeAdb({
+    settings: { http_proxy: '127.0.0.1:51548' },
+    reverseList: 'device-1 tcp:51548 tcp:51548\n',
+  });
+
+  await resetDeviceProxy('device-1', adb);
+
+  assert.ok(calls.some((call) => call.join(' ') === 'reverse --remove tcp:51548'));
+  assert.ok(calls.some((call) => call.join(' ') === 'shell settings delete global http_proxy'));
 });

@@ -1,205 +1,248 @@
 # mobile-network-mock
 
-A mobile network mocking and request interception library designed for end-to-end testing (E2E).
+English | [简体中文](./README.zh-CN.md)
 
-Provides a declarative network route API parallel to Playwright / web \`browser.route\`, intercepting and controlling mobile device traffic via an automated \`mitmproxy\` proxy and loopback control plane.
+[![CI](https://github.com/knight-kk/mobile-network-mock/actions/workflows/ci.yml/badge.svg)](https://github.com/knight-kk/mobile-network-mock/actions/workflows/ci.yml)
+[![npm version](https://img.shields.io/npm/v/mobile-network-mock.svg)](https://www.npmjs.com/package/mobile-network-mock)
+[![license](https://img.shields.io/npm/l/mobile-network-mock.svg)](./LICENSE)
+[![node](https://img.shields.io/node/v/mobile-network-mock.svg)](./package.json)
+
+Declarative network mocking and request interception for mobile end-to-end (E2E) testing, powered by `mitmproxy` and a loopback HTTP control plane.
+
+> **Platform Status**: **Android-first.** Physical Android devices and emulators are fully supported today without root. iOS Simulator support is on the [Roadmap](#roadmap).
 
 ## Features
 
-- **Declarative Route API**: \`network.route(pattern, handler)\` with \`route.fulfill()\`, \`route.continue()\`, \`route.abort()\`, and \`route.fallback()\`.
-- **Flexible Pattern Matching**: Supports glob patterns (\`*\`, \`**\`) and regular expressions against full request URLs.
-- **Request / Response Waiting**: \`network.waitForResponse(pattern, { timeout })\` to assert API responses.
-- **Request Recording**: \`network.getRequestLog()\` returns every request the proxy saw in the attempt, with mock-synthesized responses marked by an \`x-mock: hit\` header.
-- **No Root Required**: Works on unrooted devices and production images; certificate trust is a one-time manual install and the library prints the exact steps.
-- **Interactive Certificate Assist**: a local run that sees the device reject the proxy certificate pauses the test, opens \`http://mitm.it\` on the device, and waits for you to install the CA and press Enter. CI runs get a plain diagnostic that lists the rejected hosts instead.
-- **Device Proxy That Cannot Leak**: the proxy setting and the \`adb reverse\` tunnel live in the device's global state, so they are cleared on \`SIGINT\`, \`SIGTERM\`, \`SIGHUP\` and on a normal exit, and a later run heals a proxy an earlier run left behind.
-- **Non-blocking Proxy Lifecycle**: Isolated process lifecycle management with automatic cleanup on exit.
-- **Extensible Architecture**: Core routing and proxy layers are platform-agnostic, ready for both Android and iOS simulator setups.
+- **Playwright-style Route API**: `network.route(pattern, handler)` with `route.fulfill()`, `route.continue()`, `route.abort()`, and `route.fallback()`.
+- **Dual Entrypoints**:
+  - `mobile-network-mock`: Drop-in integration with `@e2e-dev/mobile` (`test`, `createMobileTest`, `onRequestLog`).
+  - `mobile-network-mock/standalone`: Zero framework dependency for Node.js, Appium, Maestro, or custom test runners.
+- **Request / Response Waiting & Recording**: `network.waitForResponse(pattern, { timeout })` and `network.getRequestLog()` (mock-synthesized responses include `x-mock: hit`).
+- **Built-in Request Body Parsers**: `parseMultipart()` (lossless binary `Buffer` parts + RFC 5987 `filename*` + boundary fallback) and `parseFormUrlEncoded()`.
+- **No Root Required**: Configures `adb reverse` and global `http_proxy` on unrooted production Android builds.
+- **Interactive CA Certificate Assist**: In local TTY runs (without `CI`), TLS handshake rejections pause, open `http://mitm.it` on the device, and guide one-time CA installation.
+- **Multi-Device Selection**: Match devices by serial (`serial` / `ANDROID_SERIAL`) or model name (`device` / `E2E_ANDROID_DEVICE`), aligned with `@e2e-dev/mobile`.
+- **Leak-Proof Device Proxy Lifecycle**: Automatic cleanup via worker-scoped fixture teardown (runs before `e2e` calls `process.exit()`), signal handlers (`SIGINT`/`SIGTERM`/`SIGHUP`), `beforeExit`, stale-proxy healing, and explicit active-tunnel removal in `resetDeviceProxy()`.
 
 ## Architecture
 
-```
-+---------------------+             +--------------------+
-|   Mobile Test Run   |             |   Android Device   |
-| (mobile-network-mock)|             |  (or iOS Simulator)|
-+----------+----------+             +---------+----------+
-           |                                  |
-           | HTTP Control Plane               | Device HTTP/S Traffic
-           v                                  v
-+----------+----------------------------------+----------+
-|                  mitmproxy (mitmdump)                   |
-|                      + addon.py                         |
-+---------------------------------------------------------+
-```
-
-1. **Proxy Process (\`proxy.ts\`)**: Spawns an ephemeral \`mitmdump\` instance on \`127.0.0.1\`.
-2. **Control Plane (\`control.ts\`)**: Lightweight HTTP server communicating with \`addon.py\`.
-3. **Route Table (\`router.ts\`)**: Matches inbound requests against registered routes, queuing decisions.
-4. **Platform Setup (\`android.ts\`)**: Handles reverse tunneling and proxy settings (no root), and prints CA certificate guidance.
-
-## Quick Start
-
-### Installation
-
-```bash
-npm install mobile-network-mock
-```
-
-### Example (with @e2e-dev/mobile or e2e)
-
-```ts
-import { test, expect } from "mobile-network-mock";
-
-test("checkout shows mocked balance", { platforms: ["android"] }, async ({ app, screen, network }) => {
-  // 1. Register route before app makes the request
-  await network.route("**/api/user/balance", async (route) => {
-    await route.fulfill({
-      status: 200,
-      json: { balance: 999.0, currency: "USD" },
-    });
-  });
-
-  // 2. Open or restart the app to route traffic through proxy
-  await app.open();
-
-  // 3. Verify UI reflects mocked data
-  await expect(screen.getByText("$999.00")).toBeVisible();
-});
-```
-
-### Standalone Proxy Usage
-
-```ts
-import { startProxy } from "mobile-network-mock";
-
-const session = await startProxy();
-await session.prepareDevice(); // configures adb reverse & proxy settings
-
-// ... run your tests ...
-
-await session.stop();
-```
-
-## Request Log
-
-The route table records every request the proxy saw, so the test (or an HTML
-report) can read what actually happened once the actions have run:
-
-```ts
-const log = network.getRequestLog();
-for (const entry of log) {
-  console.log(entry.method, entry.url, entry.status, entry.durationMs);
-}
-```
-
-\`getRequestLog()\` returns a snapshot copy of \`RequestLogEntry\` records,
-oldest first, so mutating the result cannot corrupt the log that is still
-being filled:
-
-- \`id\` is the mitmproxy flow id, or a fallback \`req-<n>\` counter id.
-  \`startedAt\` is the ISO timestamp when the proxy saw the request, and
-  \`durationMs\` the request-to-response latency, undefined when no response
-  was observed.
-- \`method\`, \`url\`, \`requestHeaders\` (lower-case names) and
-  \`requestBody\` describe the request. A body over 4 KB is cut to the limit
-  and flagged with \`requestBodyTruncated\`; a body that is not UTF-8 is only
-  flagged with \`requestBodyIsBinary\`, with no text kept for it.
-- A \`multipart/form-data\` request body is additionally parsed into
-  \`requestBodyParts\`: one record per part with its \`name\`, \`filename\`,
-  \`contentType\`, byte \`size\`, and up to 2048 bytes of UTF-8 \`text\`
-  (\`truncated\` when cut) or an \`isBinary\` flag for file payloads. Parts are
-  parsed from the full body before the 4 KB cut; the field is absent when the
-  body is not multipart or cannot be parsed.
-- \`action\` is \`fulfilled\` when a route answered the request, \`continued\`
-  when it went to the network, and \`aborted\`. \`mocked\` is true only for
-  fulfilled requests, and \`matchedPattern\` names the route that handled them
-  (the \`String()\` form of a RegExp); it is undefined for passthrough
-  traffic.
-- \`status\`, \`responseHeaders\`, \`responseBody\` and the matching binary
-  and truncated flags describe the response, under the same body rules as the
-  request. A continued request whose response never arrives keeps \`status\`
-  undefined.
-- The log keeps the most recent 2000 requests and drops the oldest past that.
-
-A synthesized response also carries an \`x-mock: hit\` header down to the
-device (an \`x-mock\` header the handler sets itself wins), so a report can
-tell mock traffic from real traffic; the app is free to ignore the header.
-
-To keep the raw traffic itself, point \`saveStreamFile\` at a path when
-starting a session, and mitmdump writes the full stream to a \`.flow\` file
-that replays with \`mitmdump -nr <file>\`:
-
-```ts
-const session = await startProxy({ saveStreamFile: ".e2e/logs/traffic.flow" });
-```
-
-## Device Proxy Lifecycle
-
-The proxy setting and the \`adb reverse\` tunnel are written to the device's
-global state, so they outlive the process that created them. A run that ends
-without clearing them leaves the phone pointing at a port nobody listens on:
-the WiFi and the signal bars look fine, but every HTTP request goes nowhere.
-
-The session handles that:
-
-- \`SIGINT\`, \`SIGTERM\` and \`SIGHUP\` run the cleanup and wait for it before the
-  process dies, so an interrupted run no longer leaves a dead proxy behind.
-- A normal exit runs the same cleanup through \`beforeExit\`.
-- The next run heals a leftover: a proxy pointing at a loopback port that
-  nothing listens on is detected and cleared before the session takes over.
-- Reverse tunnels whose host port is dead are removed, so they do not pile up
-  over the runs; a tunnel to a port that still answers is left alone.
-
-```ts
-import { inspectDeviceProxy, resetDeviceProxy, startProxy } from "mobile-network-mock";
-
-const session = await startProxy();
-await session.prepareDevice();
-
-// Read the device state at any time.
-const state = await session.deviceProxyState();
-// { serial, httpProxy, host, port, exclusionList, reverseTunnels }
-
-// Put the proxy the device had before this session back.
-await session.restoreDeviceProxy();
-
-// Or clear the proxy without stopping the proxy.
-await session.clearDeviceProxy();
-```
-
-The helpers also work without a session:
-
-```ts
-await inspectDeviceProxy();   // read only
-await resetDeviceProxy();     // clear the device-wide proxy and dead tunnels
-```
-
-If a device is already stuck on a dead proxy (for example after a \`SIGKILL\`,
-which no process can catch), clear it by hand:
-
-```bash
-adb -s <serial> shell settings delete global http_proxy
-adb -s <serial> shell settings delete global global_http_proxy_host
-adb -s <serial> shell settings delete global global_http_proxy_port
-adb -s <serial> shell settings delete global global_http_proxy_exclusion_list
-adb -s <serial> reverse --remove-all
+```text
++----------------------+             +---------------------+
+|   Mobile Test Run    |             |   Android Device    |
+| (mobile-network-mock)|             | (Physical / Emu.)   |
++----------+-----------+             +----------+----------+
+           |                                    |
+           | HTTP Control Plane (127.0.0.1)     | HTTP/HTTPS Traffic
+           v                                    v
++----------+------------------------------------+----------+
+|                  mitmproxy (mitmdump)                    |
+|                      + addon.py                          |
++----------------------------------------------------------+
 ```
 
 ## Prerequisites
 
-- **mitmproxy**: \`mitmdump\` available on \`PATH\` or specified via \`E2E_MITMDUMP\`.
-- **Android Device / Emulator**: USB debugging enabled. No root required.
-- **CA certificate (one time)**: the library only mocks traffic, it does not install certificates. The proxy reuses the machine-wide mitmproxy CA (\`~/.mitmproxy\`), so installing it once on a device covers every project. With the proxy running, open \`http://mitm.it\` on the device and install the Android certificate (or push \`~/.mitmproxy/mitmproxy-ca-cert.cer\` and install it as a CA certificate in Settings). \`prepareDevice\` prints these steps.
-  - Android 7+ (API 24+) apps only trust user CAs if the app opts in (\`networkSecurityConfig\`, usual in debug builds).
-  - Certificate pinning must be disabled in the build under test.
-  - If mock routes are not being applied, check this certificate first.
+- **Node.js** `>= 20`
+- **mitmproxy**: `mitmdump` on `PATH`, or pointed to via `E2E_MITMDUMP`.
+- **Android Debug Bridge**: `adb` on `PATH`, or pointed to via `ADB`.
+- **Android Device / Emulator**: USB debugging enabled (no root required).
+- **CA Certificate (one time)**: This library never installs certificates automatically. It reuses `~/.mitmproxy` by default so trusting the CA once covers every project:
+  1. Start the proxy and open `http://mitm.it` on the device to install the Android certificate (or push `~/.mitmproxy/mitmproxy-ca-cert.cer` via `adb push` and install it in Settings).
+  2. On Android 7+ (API 24+), apps only trust user CAs when opted in via `networkSecurityConfig` (common in debug builds).
+  3. Certificate pinning must be disabled in the build under test.
 
-## Running Tests
+## Installation
 
 ```bash
-npm test
+npm install -D mobile-network-mock
 ```
+
+When using the `@e2e-dev/mobile` integration, install `@e2e-dev/mobile` and `e2e` as well (they are optional peer dependencies and are **not** required for `mobile-network-mock/standalone`).
+
+## Quick Start
+
+### 1. With `@e2e-dev/mobile`
+
+```ts
+import { test } from 'mobile-network-mock';
+import { expect } from 'e2e';
+
+test('checkout shows mocked balance', { platforms: ['android'] }, async ({ app, screen, network }) => {
+  await network.route('**/api/user/balance', async (route) => {
+    await route.fulfill({
+      status: 200,
+      json: { balance: 999.0, currency: 'USD' },
+    });
+  });
+
+  // Register routes BEFORE opening or restarting the app
+  await app.open();
+
+  await expect(screen.getByText('$999.00')).toBeVisible();
+});
+```
+
+#### Custom Fixture with Request Log Hook (`createMobileTest`)
+
+```ts
+import { createMobileTest } from 'mobile-network-mock';
+import { writeFile } from 'node:fs/promises';
+
+export const test = createMobileTest({
+  device: process.env.E2E_ANDROID_DEVICE, // match adb devices -l model:
+  saveStreamFile: '.e2e/logs/traffic.flow',
+  async onRequestLog(entries, { startedAt, finishedAt }) {
+    try {
+      await writeFile(
+        '.e2e/request-log.json',
+        JSON.stringify({ startedAt, finishedAt, entries }, null, 2),
+      );
+    } catch (error) {
+      console.warn('failed to write request log:', error);
+    }
+  },
+});
+
+export const { describe, beforeEach, afterEach, beforeAll, afterAll } = test;
+```
+
+### 2. Standalone (Zero `@e2e-dev/mobile` Dependency)
+
+```ts
+import { startProxy } from 'mobile-network-mock/standalone';
+
+const session = await startProxy({
+  // Optional: select by serial or model name
+  device: process.env.E2E_ANDROID_DEVICE,
+});
+
+try {
+  await session.prepareDevice();
+  const network = session.createNetwork();
+
+  try {
+    await network.route('**/api/quote', async (route) => {
+      await route.fulfill({ status: 200, json: { cents: 4200 } });
+    });
+
+    const responsePromise = network.waitForResponse('**/api/quote', { timeout: 15_000 });
+    // Trigger your app or test action via Appium, Maestro, adb, etc.
+    const response = await responsePromise;
+    console.log(response.status, await response.json());
+    console.log('Recorded requests:', network.getRequestLog().length);
+  } finally {
+    await network.close();
+  }
+} finally {
+  await session.stop();
+}
+```
+
+## API Reference
+
+### Exports
+
+- **Main entry (`mobile-network-mock`)**: everything from `mobile-network-mock/standalone`, plus `test`, `describe`, `beforeEach`, `afterEach`, `beforeAll`, `afterAll`, `createMobileTest`, `mobileNetwork`, `androidNetwork` (alias), and `stopProxy`.
+- **Standalone entry (`mobile-network-mock/standalone`)**: `startProxy`, `createNetwork`, `RouteTable`, `parseMultipart`, `parseFormUrlEncoded`, `parseAdbDevices`, `inspectDeviceProxy`, `readDeviceProxyState`, `clearDeviceProxy`, `resetDeviceProxy`, `MobileMockError`, `AndroidMockError` (alias).
+
+### Request Body Parsing
+
+`MobileRequest` exposes `postData` for lossless UTF-8 bodies and `postDataBase64` for binary payloads (such as multipart image uploads).
+
+```ts
+import { parseFormUrlEncoded, parseMultipart } from 'mobile-network-mock/standalone';
+
+await network.route('**/upload', async (route) => {
+  const parts = parseMultipart(route.request);
+  const meta = JSON.parse(parts.find((p) => p.name === 'data')?.text() ?? '{}');
+  const photo = parts.find((p) => p.filename !== undefined);
+  console.log(meta, photo?.filename, photo?.body.length);
+  await route.fulfill({ json: { ok: true } });
+});
+
+await network.route('**/submit', async (route) => {
+  const form = parseFormUrlEncoded(route.request);
+  console.log(form);
+  await route.fulfill({ json: { ok: true } });
+});
+```
+
+### Multi-Device Selection
+
+Device resolution priority:
+1. Explicit `serial` option
+2. `ANDROID_SERIAL` environment variable
+3. Explicit `device` option (matches `model:<name>` from `adb devices -l`)
+4. `E2E_ANDROID_DEVICE` environment variable
+5. The single connected online device
+
+If multiple devices are connected without a matching filter, the error message lists every device's `serial (model)`.
+
+### Request Log (`getRequestLog()`)
+
+`network.getRequestLog()` returns a detached snapshot copy of `RequestLogEntry[]` (oldest first, capped at 2,000 entries):
+
+- Bodies larger than 4 KB are truncated (`requestBodyTruncated` / `responseBodyTruncated`).
+- Non-UTF-8 or non-textual bodies are flagged with `requestBodyIsBinary` / `responseBodyIsBinary`.
+- `multipart/form-data` requests additionally expose summarized `requestBodyParts` (parsed from the full body before truncation).
+- Fulfilled responses automatically carry `x-mock: hit` unless the handler explicitly sets `x-mock`.
+- Pass `saveStreamFile: '.e2e/logs/traffic.flow'` to record raw traffic replayable with `mitmdump -nr <file>`.
+
+### Device Proxy Lifecycle & Helpers
+
+```ts
+import {
+  inspectDeviceProxy,
+  resetDeviceProxy,
+  stopProxy,
+} from 'mobile-network-mock';
+
+const state = await inspectDeviceProxy();
+// { serial, httpProxy, host, port, exclusionList, reverseTunnels }
+
+await resetDeviceProxy(); // clears global proxy, dead tunnels, and the active loopback tunnel
+await stopProxy();        // stops the shared @e2e-dev/mobile fixture proxy
+```
+
+### Naming Aliases
+
+The library uses platform-neutral `Mobile*` names (`MobileNetwork`, `MobileRequest`, `MobileResponse`, `MobileRoute`, `MobileMockError`, `mobileNetwork`). `Android*` aliases (`AndroidNetwork`, `AndroidRequest`, `AndroidResponse`, `AndroidRoute`, `AndroidMockError`, `androidNetwork`) remain exported for backward compatibility.
+
+## Troubleshooting
+
+- **HTTPS requests are not intercepted / `waitForResponse` times out**: Check that the mitmproxy CA is installed and trusted on the device, and that the build under test accepts user CAs without certificate pinning.
+- **No requests arrive at all**: Ensure the device screen is awake (Android Doze pauses background traffic) and register `network.route()` *before* calling `app.open()`.
+- **Device lost internet after `SIGKILL`**: A `SIGKILL` cannot be caught by any process. Run `npx` / Node to call `resetDeviceProxy()`, or clear manually:
+
+  ```bash
+  adb -s <serial> shell settings delete global http_proxy
+  adb -s <serial> shell settings delete global global_http_proxy_host
+  adb -s <serial> shell settings delete global global_http_proxy_port
+  adb -s <serial> shell settings delete global global_http_proxy_exclusion_list
+  adb -s <serial> reverse --remove-all
+  ```
+
+- **Note on `mitmdump` / `curl` tests**: Tests that spawn `mitmdump` automatically skip when `mitmdump` is not installed.
+
+## Roadmap
+
+- iOS Simulator proxy automation (`xcrun simctl` / system proxy + CA setup guidance)
+- Built-in response delay / latency simulation helper
+- CLI helper for `inspect` / `reset` device proxy state
+
+## Examples
+
+- [`examples/e2e-mobile.ts`](./examples/e2e-mobile.ts) — `@e2e-dev/mobile` with `createMobileTest`, `onRequestLog`, and body parsers
+- [`examples/standalone.ts`](./examples/standalone.ts) — standalone usage without `@e2e-dev/mobile`
+
+## Contributing
+
+See [CONTRIBUTING.md](./CONTRIBUTING.md).
+
+## Security
+
+See [SECURITY.md](./SECURITY.md).
 
 ## License
 
-[MIT](LICENSE)
+[MIT](./LICENSE) © knight-kk
