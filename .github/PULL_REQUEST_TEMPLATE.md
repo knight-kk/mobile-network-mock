@@ -12,5 +12,5 @@
 ## Checklist
 
 - [ ] Added or updated unit tests for new behavior
-- [ ] Updated `README.md` / `README.zh-CN.md` if public API changed
+- [ ] Updated `README.md` / `docs/README.zh-CN.md` if public API changed
 - [ ] Confirmed `mobile-network-mock/standalone` does not import `@e2e-dev/mobile`

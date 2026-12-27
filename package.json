@@ -1,6 +1,6 @@
 {
   "name": "mobile-network-mock",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Network mock and request interception for mobile end-to-end testing (Android-first)",
   "type": "module",
   "main": "./dist/index.js",
@@ -19,7 +19,6 @@
   },
   "files": [
     "dist",
-    "README.zh-CN.md",
     "CHANGELOG.md"
   ],
   "engines": {
@@ -41,7 +40,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/knight-kk/mobile-network-mock.git"
+    "url": "git+https://github.com/knight-kk/mobile-network-mock.git"
   },
   "homepage": "https://github.com/knight-kk/mobile-network-mock#readme",
   "bugs": {

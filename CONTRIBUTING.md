@@ -28,7 +28,7 @@ Prerequisites for full test coverage:
 1. Write focused changes with unit tests in `tests/`.
 2. Keep `src/standalone.ts` free of `@e2e-dev/mobile` imports.
 3. Ensure `npm run typecheck`, `npm test`, and `npm run build` all pass before opening a pull request.
-4. Keep English and Chinese README docs (`README.md` and `README.zh-CN.md`) aligned when changing public APIs.
+4. Keep English and Chinese README docs (`README.md` and `docs/README.zh-CN.md`) aligned when changing public APIs.
 5. Never commit `dist/`, `.e2e/`, certificates, or real device/user traffic logs.
 
 ## Pull Request Process

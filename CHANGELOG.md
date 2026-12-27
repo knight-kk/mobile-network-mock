@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-27
+
+### Fixed
+- Moved `README.zh-CN.md` to `docs/README.zh-CN.md` (and removed it from `package.json#files`) so npm unambiguously selects `README.md` as the primary package README instead of packing and overwriting it with `README.zh-CN.md`.
+- Converted relative repository links in `README.md` to absolute GitHub URLs so they work on npmjs.com as well as GitHub.
+- Normalized `repository.url` in `package.json` to `git+https://github.com/knight-kk/mobile-network-mock.git` to eliminate the `npm publish` auto-correction warning.
+
 ## [0.2.0] - 2026-12-26
 
 ### Added

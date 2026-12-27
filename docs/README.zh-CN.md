@@ -1,11 +1,11 @@
 # mobile-network-mock
 
-[English](./README.md) | 简体中文
+[English](../README.md) | 简体中文
 
 [![CI](https://github.com/knight-kk/mobile-network-mock/actions/workflows/ci.yml/badge.svg)](https://github.com/knight-kk/mobile-network-mock/actions/workflows/ci.yml)
 [![npm version](https://img.shields.io/npm/v/mobile-network-mock.svg)](https://www.npmjs.com/package/mobile-network-mock)
-[![license](https://img.shields.io/npm/l/mobile-network-mock.svg)](./LICENSE)
-[![node](https://img.shields.io/node/v/mobile-network-mock.svg)](./package.json)
+[![license](https://img.shields.io/npm/l/mobile-network-mock.svg)](../LICENSE)
+[![node](https://img.shields.io/node/v/mobile-network-mock.svg)](../package.json)
 
 面向移动端端到端（E2E）测试的声明式网络 Mock 与请求拦截库，基于 `mitmproxy` 与本地回环 HTTP 控制面实现。
 
@@ -212,17 +212,17 @@ await network.route('**/submit', async (route) => {
 
 ## 示例
 
-- [`examples/e2e-mobile.ts`](./examples/e2e-mobile.ts) — 结合 `@e2e-dev/mobile` 使用 `createMobileTest`、`onRequestLog` 与请求体解析
-- [`examples/standalone.ts`](./examples/standalone.ts) — 零 `@e2e-dev/mobile` 依赖的独立用法
+- [`examples/e2e-mobile.ts`](../examples/e2e-mobile.ts) — 结合 `@e2e-dev/mobile` 使用 `createMobileTest`、`onRequestLog` 与请求体解析
+- [`examples/standalone.ts`](../examples/standalone.ts) — 零 `@e2e-dev/mobile` 依赖的独立用法
 
 ## 参与贡献
 
-请查阅 [CONTRIBUTING.md](./CONTRIBUTING.md)。
+请查阅 [CONTRIBUTING.md](../CONTRIBUTING.md)。
 
 ## 安全说明
 
-请查阅 [SECURITY.md](./SECURITY.md)。
+请查阅 [SECURITY.md](../SECURITY.md)。
 
 ## 开源协议
 
-[MIT](./LICENSE) © knight-kk
+[MIT](../LICENSE) © knight-kk

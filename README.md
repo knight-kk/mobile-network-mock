@@ -1,11 +1,11 @@
 # mobile-network-mock
 
-English | [简体中文](./README.zh-CN.md)
+English | [简体中文](https://github.com/knight-kk/mobile-network-mock/blob/main/docs/README.zh-CN.md)
 
 [![CI](https://github.com/knight-kk/mobile-network-mock/actions/workflows/ci.yml/badge.svg)](https://github.com/knight-kk/mobile-network-mock/actions/workflows/ci.yml)
 [![npm version](https://img.shields.io/npm/v/mobile-network-mock.svg)](https://www.npmjs.com/package/mobile-network-mock)
-[![license](https://img.shields.io/npm/l/mobile-network-mock.svg)](./LICENSE)
-[![node](https://img.shields.io/node/v/mobile-network-mock.svg)](./package.json)
+[![license](https://img.shields.io/npm/l/mobile-network-mock.svg)](https://github.com/knight-kk/mobile-network-mock/blob/main/LICENSE)
+[![node](https://img.shields.io/node/v/mobile-network-mock.svg)](https://github.com/knight-kk/mobile-network-mock/blob/main/package.json)
 
 Declarative network mocking and request interception for mobile end-to-end (E2E) testing, powered by `mitmproxy` and a loopback HTTP control plane.
 
@@ -232,17 +232,17 @@ The library uses platform-neutral `Mobile*` names (`MobileNetwork`, `MobileReque
 
 ## Examples
 
-- [`examples/e2e-mobile.ts`](./examples/e2e-mobile.ts) — `@e2e-dev/mobile` with `createMobileTest`, `onRequestLog`, and body parsers
-- [`examples/standalone.ts`](./examples/standalone.ts) — standalone usage without `@e2e-dev/mobile`
+- [`examples/e2e-mobile.ts`](https://github.com/knight-kk/mobile-network-mock/blob/main/examples/e2e-mobile.ts) — `@e2e-dev/mobile` with `createMobileTest`, `onRequestLog`, and body parsers
+- [`examples/standalone.ts`](https://github.com/knight-kk/mobile-network-mock/blob/main/examples/standalone.ts) — standalone usage without `@e2e-dev/mobile`
 
 ## Contributing
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md).
+See [CONTRIBUTING.md](https://github.com/knight-kk/mobile-network-mock/blob/main/CONTRIBUTING.md).
 
 ## Security
 
-See [SECURITY.md](./SECURITY.md).
+See [SECURITY.md](https://github.com/knight-kk/mobile-network-mock/blob/main/SECURITY.md).
 
 ## License
 
-[MIT](./LICENSE) © knight-kk
+[MIT](https://github.com/knight-kk/mobile-network-mock/blob/main/LICENSE) © knight-kk
